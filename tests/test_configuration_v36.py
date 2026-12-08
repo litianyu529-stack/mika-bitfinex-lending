@@ -8,7 +8,7 @@ import pytest
 
 import Configuration
 from StateStore import LendingStateStore
-from StrategyV3 import LEGACY_QUICK_MODE, StrategyPolicyV3, json_decimal
+from StrategyV3 import BORROW_DEPTH_POLICY_FIELDS, LEGACY_QUICK_MODE, StrategyPolicyV3, json_decimal
 
 
 D = Decimal
@@ -56,6 +56,21 @@ def _strategy_rows(store):
     with store.read_connection() as connection:
         return {table: [dict(row) for row in connection.execute(f"SELECT * FROM {table}")]
                 for table in ("strategy_versions", "order_intents", "reprice_chains", "strategy_events")}
+
+
+def test_current_policy_without_depth_controls_keeps_version(tmp_path):
+    def prior_v36(payload):
+        payload.update(quick_pricing_mode=LEGACY_QUICK_MODE, quick_start_premium_apr_points="0.10")
+        for key in BORROW_DEPTH_POLICY_FIELDS:
+            payload.pop(key)
+
+    config_path, store, version = _legacy_active(tmp_path, prior_v36)
+    _seed_legacy_chain(store, version)
+    prior = _strategy_rows(store)
+    assert Configuration.normalize_current_active_strategy(config_path) == {
+        "changed": False, "versionId": version, "backup": None,
+    }
+    assert _strategy_rows(store) == prior
 
 
 @pytest.mark.parametrize("schema", [16, 18])

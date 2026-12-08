@@ -5,7 +5,7 @@ import json
 from decimal import Decimal
 
 
-MANUAL_PROTECTION_MS = 120 * 60_000
+MANUAL_PROTECTION_MS = 45 * 60_000
 
 
 def parameter_digest(offer):
@@ -36,17 +36,24 @@ def protection_payload(record, now_ms):
     if not record:
         return None
     pending = record["state"] == "WAITING"
-    until = int(record["protected_until_ms"])
+    # Recalculate existing protections from the original operation time.
+    operated_at = int(record["operated_at_ms"])
+    until = operated_at + MANUAL_PROTECTION_MS if pending else int(record["protected_until_ms"])
+    protected = pending and now_ms <= until
     return {
-        "status": ("PROTECTED" if now_ms < until else "READY") if pending else record["state"],
-        "protected": pending and now_ms < until,
+        "status": ("PROTECTED" if protected else "READY") if pending else record["state"],
+        "protected": protected,
         "needsTakeover": pending,
-        "operatedAtMs": record["operated_at_ms"],
+        "operatedAtMs": operated_at,
         "protectedUntilMs": until,
-        "remainingSeconds": max(0, (until - now_ms + 999) // 1000) if pending else 0,
+        "remainingSeconds": max(1, (until - now_ms + 999) // 1000) if protected else 0,
         "timeSource": record["time_source"],
         "reason": record.get("reason"),
     }
+
+
+def protection_blocks_adjustment(protection, reasons=()):
+    return bool(protection and protection["protected"] and "below_new_floor" not in reasons)
 
 
 class ManualProtectionStore:

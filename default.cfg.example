@@ -57,6 +57,9 @@ balanced_start_premium_percent = 5
 quick_pricing_mode = EXPLORATION_V4
 # Net annual percentage POINTS: reference 6% plus 0.10 points means 6.10%.
 quick_start_premium_apr_points = 0.10
+enable_depth_pricing = false
+enable_small_balance_allocation = false
+enable_depth_repricing = false
 high_start_premium_percent = 12
 balanced_landing_stage = 5
 high_landing_stage = 7

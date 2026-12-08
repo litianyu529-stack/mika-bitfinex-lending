@@ -15,6 +15,7 @@ from bitfinex import Bitfinex
 from FileUtils import atomic_write_text
 from StateStore import LendingStateStore
 from StrategyV3 import (
+    BORROW_DEPTH_POLICY_FIELDS,
     StrategyPolicyV3,
     json_decimal,
     policy_v3_to_json,
@@ -123,6 +124,7 @@ V3_BOOL_FIELDS = {
     "enable_frr_delta_variable",
     "enable_hidden",
     "adopt_external_offers",
+    *BORROW_DEPTH_POLICY_FIELDS,
 }
 V3_INT_FIELDS = {
     "minimum_offer_minutes",
@@ -329,22 +331,26 @@ def backup_strategy_state(config_path, state_db_file):
     return {"config": config_backup, "database": database_backup}
 
 
-def _legacy_quick_defaults_are_compatible(record, canonical):
-    """Accept only an intact V3.5 policy extended by the two inert defaults.
+def _added_strategy_defaults_are_compatible(record, canonical):
+    """Keep the original version when a complete older policy omits only inert defaults.
 
     Keeping its original content hash avoids creating a second strategy and
     rebinding existing chains merely because the application gained fields.
     """
     raw = record.get("policy")
-    defaults = {"quick_pricing_mode": "EXPLORATION_V4", "quick_start_premium_apr_points": "0.10"}
-    if not isinstance(raw, dict) or set(canonical) - set(raw) != set(defaults):
+    if not isinstance(raw, dict):
         return False
-    if any(canonical.get(key) != value for key, value in defaults.items()):
+    quick_defaults = {"quick_pricing_mode": "EXPLORATION_V4", "quick_start_premium_apr_points": "0.10"}
+    defaults = {**quick_defaults, **dict.fromkeys(BORROW_DEPTH_POLICY_FIELDS, False)}
+    missing = set(canonical) - set(raw)
+    if not missing or not missing <= defaults.keys() or missing.intersection(quick_defaults) not in (
+        set(), set(quick_defaults),
+    ):
         return False
-    if set(raw) != set(canonical) - set(defaults):
+    if any(canonical[key] != defaults[key] for key in missing) or set(raw) != set(canonical) - missing:
         return False
     original = json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    expected = json.dumps({key: value for key, value in canonical.items() if key not in defaults},
+    expected = json.dumps({key: value for key, value in canonical.items() if key not in missing},
                           ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return (original == expected
             and record.get("version_id") == hashlib.sha256(original.encode("utf-8")).hexdigest()[:16])
@@ -378,7 +384,7 @@ def normalize_current_active_strategy(config_path):
             json_decimal(pre_policy.__dict__), ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
         pre_version = hashlib.sha256(pre_serialized.encode("utf-8")).hexdigest()[:16]
-        if pre_migration_active["version_id"] != pre_version and not _legacy_quick_defaults_are_compatible(
+        if pre_migration_active["version_id"] != pre_version and not _added_strategy_defaults_are_compatible(
             pre_migration_active, json_decimal(pre_policy.__dict__),
         ):
             backup = backup_strategy_state(config_path, settings.state_db_file)
@@ -387,7 +393,7 @@ def normalize_current_active_strategy(config_path):
     canonical = json_decimal(policy.__dict__)
     serialized = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     canonical_version = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
-    if active["version_id"] == canonical_version or _legacy_quick_defaults_are_compatible(active, canonical):
+    if active["version_id"] == canonical_version or _added_strategy_defaults_are_compatible(active, canonical):
         store.repair_normalized_reprice_chains(active["version_id"])
         return {"changed": False, "versionId": active["version_id"], "backup": None}
     if backup is None:
@@ -463,7 +469,9 @@ def config_api_payload(config_path):
     validate_settings(settings)
     client = Bitfinex(settings.api_key, settings.api_secret)
     store = LendingStateStore(settings.state_db_file)
-    active, active_policy = ensure_active_strategy_v3(store, settings)
+    ensure_active_strategy_v3(store, settings)
+    strategy_state = store.strategy_state()
+    active, draft, pending = (strategy_state[key] for key in ("active", "draft", "pending"))
     return {
         "configPath": os.path.abspath(config_path),
         "credentialsConfigured": client.has_credentials(),
@@ -484,18 +492,10 @@ def config_api_payload(config_path):
             "jsonlogsize": str(settings.json_log_size if settings.json_log_size != -1 else 200),
             "startwebserver": str(settings.web_server).lower(),
         },
-        "strategyV3": strategy_v3_api_values(active_policy),
-        "strategyV3Draft": None
-        if store.strategy("DRAFT") is None
-        else strategy_v3_api_values(strategy_v3_from_record(store.strategy("DRAFT"))),
-        "strategyV3Pending": None
-        if store.strategy("PENDING") is None
-        else strategy_v3_api_values(strategy_v3_from_record(store.strategy("PENDING"))),
-        "strategyV3State": {
-            "active": active,
-            "draft": store.strategy("DRAFT"),
-            "pending": store.strategy("PENDING"),
-        },
+        "strategyV3": strategy_v3_api_values(strategy_v3_from_record(active)),
+        "strategyV3Draft": strategy_v3_api_values(strategy_v3_from_record(draft)) if draft else None,
+        "strategyV3Pending": strategy_v3_api_values(strategy_v3_from_record(pending)) if pending else None,
+        "strategyV3State": strategy_state,
         "runtimeV3": {
             "defaultMode": "PAUSED",
             "stateDatabase": os.path.abspath(settings.state_db_file),

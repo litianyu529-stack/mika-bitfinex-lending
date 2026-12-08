@@ -91,6 +91,7 @@ class BitfinexMarketDataHub:
         self._public_disconnected_since_ms = None
         self._auth_disconnected_since_ms = None
         self._rest_last_sync_ms = None
+        self._rest_book_observed_at_ms = None
         self._last_error = ""
 
     def start(self):
@@ -250,6 +251,7 @@ class BitfinexMarketDataHub:
                     isinstance(entry, (list, tuple)) and len(entry) >= 4 for entry in entries
                 ):
                     self._public_book_message_ms = now
+                    self._rest_book_observed_at_ms = None
             elif channel == "trades":
                 if len(message) >= 3 and message[1] in {"fte", "ftu", "te", "tu"}:
                     entries = [message[2]]
@@ -437,12 +439,14 @@ class BitfinexMarketDataHub:
         credits=None,
         loans=None,
         synced_at_ms=None,
+        book_observed_at_ms=None,
     ):
         now = int(synced_at_ms if synced_at_ms is not None else _now_ms())
         with self._lock:
             if book is not None:
                 self._book = {}
                 self._public_book_message_ms = None
+                self._rest_book_observed_at_ms = int(book_observed_at_ms if book_observed_at_ms is not None else now)
                 for entry in book:
                     if isinstance(entry, dict):
                         rate, period, amount = D(entry["rate"]), int(entry["period"]), D(entry["amount"])
@@ -553,6 +557,8 @@ class BitfinexMarketDataHub:
                 "publicGeneration": self._public_generation,
                 "authGeneration": self._auth_generation if self.api_key else None,
                 "bookSnapshotReady": self._book_snapshot_ready,
+                "bookObservedAtMs": (self._public_book_message_ms if public_ready else None)
+                or self._rest_book_observed_at_ms,
                 "accountSnapshotsReady": auth_ready if self.api_key else None,
                 "walletAvailableReady": wallet_available_ready if self.api_key else None,
                 "publicAgeMs": public_age,

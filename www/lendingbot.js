@@ -394,11 +394,11 @@ function repriceLabel(offer) {
         const until = new Date(protection.protectedUntilMs).toLocaleString("zh-CN");
         const minutes = Math.max(0, Math.ceil((protection.protectedUntilMs - Date.now()) / 60000));
         const source = protection.timeSource === "FIRST_OBSERVED" ? " · 操作时间异常，按首次发现计时" : "";
-        return `${age} · 手动保护中 · 剩余 ${minutes} 分钟 · 预计 ${until} 后接管${source} · 安全规则可提前处理`;
+        return `${age} · 手动保护中 · 剩余 ${minutes} 分钟 · 预计 ${until} 后接管${source} · 仅低于利率底线可提前撤单`;
     }
     if (protection?.needsTakeover) return `${age} · 手动保护已到期，等待安全核验后接管`;
     if (protection?.reason && protection.reason !== "external_takeover") {
-        return `${age} · 安全规则提前处理：${protection.reason}`;
+        return `${age} · 策略处理原因 · ${protection.reason}`;
     }
     const state = offer.repriceState;
     if (!state) return age;

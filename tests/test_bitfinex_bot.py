@@ -151,6 +151,15 @@ def write_test_config(path, extra_bot=None):
         config.write(file)
 
 
+def strategy_save_payload(config, **changes):
+    return {
+        "strategyV3": {**(config["strategyV3Draft"] or config["strategyV3Pending"] or config["strategyV3"]), **changes},
+        "expectedVersions": {
+            key: row["version_id"] if row else None for key, row in config["strategyV3State"].items()
+        },
+    }
+
+
 def build_strategy_settings(extra_bot=None):
     bot = {
         "mindailyrate": "0.04",
@@ -442,6 +451,115 @@ class BitfinexBotTests(unittest.TestCase):
                     },
                     FakePreflightClient,
                 )
+
+    def test_one_save_activates_existing_draft_offline_and_preflight_uses_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.cfg")
+            write_test_config(path)
+            context = lendingbot.AppContext.for_project(directory, config_path=path, client_factory=FakePreflightClient)
+            store, _ = lendingbot.v3_store_for_config(path)
+            original = lendingbot.config_api_payload(path)["strategyV3State"]["active"]
+            store.save_strategy({**original["policy"], "max_lend_percent": "0.8"}, "PENDING")
+            draft = store.save_strategy({**original["policy"], "max_lend_percent": "0.9"}, "DRAFT")
+            payload = strategy_save_payload(lendingbot.config_api_payload(path))
+            with mock.patch.object(lendingbot, "Bitfinex", side_effect=AssertionError("save must be offline")):
+                saved = lendingbot.commit_dashboard_strategy(path, payload, context)
+            self.assertEqual(saved["strategyVersions"], {"active": draft, "draft": None, "pending": None})
+            self.assertEqual(saved["status"], "ACTIVE")
+            self.assertFalse(saved["workerRunning"])
+
+            preflight = lendingbot.create_controlled_bot_preflight(path, context=context)
+            self.assertTrue(preflight["canStart"], preflight["checks"])
+            self.assertEqual(preflight["summary"]["activeStrategyVersion"], draft)
+            retried = lendingbot.commit_dashboard_strategy(path, payload, context)
+            self.assertEqual(retried, saved)
+            self.assertEqual(context.process_state.preflight["preflightId"], preflight["preflightId"])
+            with store.read_connection() as connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM strategy_events").fetchone()[0], 1)
+
+    def test_running_recovery_queues_one_policy_and_keeps_active(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.cfg")
+            write_test_config(path)
+            context = lendingbot.AppContext.for_project(directory, config_path=path)
+            config = lendingbot.config_api_payload(path)
+            store, _ = lendingbot.v3_store_for_config(path)
+            store.set_mode("PAUSED", "test recovery")
+            lock = lendingbot.LiveProcessLock(context.live_lock_path)
+            self.assertTrue(lock.acquire(path, {"role": "live_worker"}))
+            try:
+                payload = strategy_save_payload(config, max_lend_percent="90")
+                saved = lendingbot.commit_dashboard_strategy(path, payload, context)
+                self.assertEqual(saved["status"], "PENDING")
+                self.assertTrue(saved["workerRunning"])
+                self.assertEqual(saved, lendingbot.commit_dashboard_strategy(path, payload, context))
+                self.assertEqual(store.strategy("ACTIVE"), config["strategyV3State"]["active"])
+                conflicting = strategy_save_payload(lendingbot.config_api_payload(path), max_lend_percent="80")
+                with self.assertRaises(lendingbot.ApiRequestError) as error:
+                    lendingbot.commit_dashboard_strategy(path, conflicting, context)
+                self.assertEqual(error.exception.code, "PENDING_BUSY")
+                self.assertEqual(store.strategy("PENDING")["version_id"], saved["versionId"])
+            finally:
+                lock.release()
+
+    def test_invalid_and_stale_saves_preserve_saved_strategy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.cfg")
+            write_test_config(path)
+            context = lendingbot.AppContext.for_project(directory, config_path=path)
+            config = lendingbot.config_api_payload(path)
+            with self.assertRaises(lendingbot.ApiRequestError) as error:
+                lendingbot.commit_dashboard_strategy(path, strategy_save_payload(config, short_floor_apr=None), context)
+            self.assertEqual(error.exception.code, "INVALID_STRATEGY")
+            self.assertEqual(lendingbot.config_api_payload(path)["strategyV3State"], config["strategyV3State"])
+            saved = lendingbot.commit_dashboard_strategy(
+                path, strategy_save_payload(config, max_lend_percent="90"), context,
+            )
+            with self.assertRaises(lendingbot.ApiRequestError) as error:
+                lendingbot.commit_dashboard_strategy(
+                    path, strategy_save_payload(config, max_lend_percent="80"), context,
+                )
+            self.assertEqual(error.exception.code, "STRATEGY_STALE")
+            self.assertEqual(lendingbot.config_api_payload(path)["strategyV3State"]["active"], saved["strategy"])
+
+    def test_preflight_created_during_save_rejects_old_version_even_without_config_mirror(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.cfg")
+            write_test_config(path)
+            context = lendingbot.AppContext.for_project(directory, config_path=path, client_factory=FakePreflightClient)
+            payload = strategy_save_payload(lendingbot.config_api_payload(path), max_lend_percent="90")
+            evaluate = lendingbot.evaluate_live_preflight
+
+            def evaluate_and_save(*args, **kwargs):
+                result = evaluate(*args, **kwargs)
+                saved = lendingbot.commit_dashboard_strategy(path, payload, context)
+                self.assertIn("mirrorWarning", saved)
+                return result
+
+            with mock.patch.object(lendingbot, "mirror_active_strategy_v3", side_effect=OSError("write denied")):
+                with mock.patch.object(lendingbot, "evaluate_live_preflight", side_effect=evaluate_and_save):
+                    stale = lendingbot.create_controlled_bot_preflight(path, context=context)
+            self.assertIsNone(context.process_state.preflight)
+            self.assertFalse(stale["canStart"])
+            self.assertIn("strategy_changed", [check["id"] for check in stale["checks"]])
+            fresh = lendingbot.create_controlled_bot_preflight(path, context=context)
+            self.assertTrue(fresh["canStart"], fresh["checks"])
+            self.assertNotEqual(stale["summary"]["activeStrategyVersion"], fresh["summary"]["activeStrategyVersion"])
+
+    def test_save_does_not_wait_for_in_progress_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.cfg")
+            write_test_config(path)
+            context = lendingbot.AppContext.for_project(directory, config_path=path)
+            config = lendingbot.config_api_payload(path)
+            payload = strategy_save_payload(config, max_lend_percent="90")
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                with context.process_state.lock:
+                    future = executor.submit(lendingbot.commit_dashboard_strategy, path, payload, context)
+                    with self.assertRaises(lendingbot.ApiRequestError) as error:
+                        future.result(timeout=2)
+                self.assertEqual(error.exception.code, "STRATEGY_BUSY")
+            self.assertEqual(lendingbot.config_api_payload(path)["strategyV3State"], config["strategyV3State"])
 
     def test_fixed_credit_is_limit_and_unknown_variable_is_not_false_disabled(self):
         policy = lendingbot.StrategyPolicyV3(

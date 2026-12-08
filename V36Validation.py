@@ -10,6 +10,7 @@ import sqlite3
 from decimal import Decimal, InvalidOperation
 
 from StrategyV3 import (
+    BORROW_DEPTH_POLICY_FIELDS,
     EXECUTABLE_QUICK_MODE,
     StrategyPolicyV3,
     json_decimal,
@@ -19,7 +20,9 @@ from StrategyV3 import (
 
 
 ENGINE_VERSION = "event-v36-v1"
+YIELD_ENGINE_VERSION = "event-yield-v1"
 CERTIFICATE_KEY = "v36_validation_certificate"
+YIELD_CERTIFICATE_PREFIX = "yield_validation_certificate:"
 DAY_MS = 86_400_000
 EXPECTED_SCENARIOS = {
     f"q{queue}-delay{delay}-{repayment}": (queue, delay, repayment)
@@ -38,6 +41,13 @@ def _digest(value):
 def canonical_policy_fingerprint(policy):
     """Match the policy fingerprint emitted by the event research report."""
     return _digest(policy if isinstance(policy, dict) else vars(policy))
+
+
+def _evidence_policy_fingerprint(policy, candidate):
+    payload = policy if isinstance(policy, dict) else vars(policy)
+    # Existing certificates omit these disabled controls. Enabled settings must always be bound by the report.
+    return _digest({name: value for name, value in payload.items()
+                    if name not in BORROW_DEPTH_POLICY_FIELDS or name in candidate or value is not False})
 
 
 def _decimal(value):
@@ -93,7 +103,8 @@ def _verified_coverage(coverage, start, end):
 def _report_reasons(report, policy=None):
     report = _object(report)
     reasons = []
-    if report.get("engineVersion") != ENGINE_VERSION:
+    yield_evidence = report.get("engineVersion") == YIELD_ENGINE_VERSION
+    if report.get("engineVersion") != ENGINE_VERSION and not yield_evidence:
         reasons.append("The report must use the event-v36-v1 engine.")
     selection = _object(report.get("selection"))
     if selection.get("eligibleForLiveCandidate") is not True or selection.get("candidate") != "C":
@@ -105,17 +116,17 @@ def _report_reasons(report, policy=None):
     try:
         parsed_candidate = policy_v3_with_overrides(StrategyPolicyV3(), candidate)
         validate_policy_v3(parsed_candidate, require_live_floors=True)
-        if canonical_policy_fingerprint(parsed_candidate) != fingerprint:
+        if _evidence_policy_fingerprint(parsed_candidate, candidate) != fingerprint:
             reasons.append("Candidate parameters must include the complete canonical policy.")
     except (ValueError, TypeError, AttributeError, ArithmeticError):
         reasons.append("Candidate policy is not valid for LIVE execution.")
     if selection.get("candidatePolicyFingerprint") != fingerprint:
         reasons.append("The candidate policy fingerprint does not match its parameters.")
-    if policy is not None and canonical_policy_fingerprint(policy) != fingerprint:
+    if policy is not None and _evidence_policy_fingerprint(policy, candidate) != fingerprint:
         reasons.append("The active policy differs from the validated candidate.")
-    if candidate.get("quick_pricing_mode") != EXECUTABLE_QUICK_MODE or not _number_is(
-        candidate.get("quick_start_premium_apr_points"), Decimal("0.10")
-    ):
+    if not yield_evidence and (candidate.get("quick_pricing_mode") != EXECUTABLE_QUICK_MODE
+                              or not _number_is(candidate.get("quick_start_premium_apr_points"), Decimal("0.10"))
+                              or any(candidate.get(name) for name in BORROW_DEPTH_POLICY_FIELDS)):
         reasons.append("The candidate must use executable pricing with a 0.10 net APR point premium.")
 
     splits = _object(report.get("split"))
@@ -129,6 +140,18 @@ def _report_reasons(report, policy=None):
         if not valid or (previous_end is not None and start != previous_end):
             reasons.append(f"The {name} interval does not match the continuous 60/15/15 split.")
         previous_end = end
+
+    if yield_evidence:
+        screen = _object(report.get("trainingScreen"))
+        train = _object(splits.get("train"))
+        baseline = selection.get("baselinePolicyFingerprint")
+        if (screen.get("candidatePolicyFingerprint") != fingerprint or not screen.get("selected")
+                or screen.get("positiveGain") is not True
+                or screen.get("window") != {key: train.get(key) for key in ("startMs", "endMs")}):
+            reasons.append("Yield evidence must bind the candidate to the training-only selection.")
+        if not isinstance(baseline, str) or len(baseline) != 64 or baseline == fingerprint:
+            reasons.append("Yield evidence must identify a distinct current baseline policy.")
+    version_ids = {"A": str(selection.get("baselinePolicyFingerprint") or "")[:16], "C": fingerprint[:16]}
 
     data = _object(report.get("data"))
     if not _verified_coverage(
@@ -171,7 +194,8 @@ def _report_reasons(report, policy=None):
                 or not _number_is(assumptions.get("delay_seconds"), delay)
                 or assumptions.get("repayment_mode") != repayment
                 or not _number_is(assumptions.get("control_seconds"), 60)
-                or not _number_is(assumptions.get("seed"), 307)):
+                or not _number_is(assumptions.get("seed"), 307)
+                or (yield_evidence and assumptions.get("match_observed_bids") is not True)):
             reasons.append(f"{identity}: execution assumptions do not match the declared scenario.")
         if (row.get("available") is not True or row.get("pass") is not True
                 or evidence.get("dataUsable") is not True or evidence.get("passed") is not True):
@@ -180,9 +204,13 @@ def _report_reasons(report, policy=None):
         if set(variants) != {"A", "B", "C"}:
             reasons.append(f"{identity}: missing strategy metrics.")
         for label in ("A", "B", "C"):
-            quality = _object(_object(variants.get(label)).get("dataQuality"))
+            detail = _object(variants.get(label))
+            if yield_evidence and label in version_ids and detail.get("versionId") != version_ids[label]:
+                reasons.append(f"{identity}/{label}: the policy must match the frozen comparison.")
+            quality = _object(detail.get("dataQuality"))
             if (quality.get("historicalBook") is not True or quality.get("repaymentCalibrationUsable") is not True
-                    or quality.get("tradeCoverageComplete") is not True):
+                    or quality.get("tradeCoverageComplete") is not True
+                    or (yield_evidence and quality.get("matchedObservedBids") is not True)):
                 reasons.append(f"{identity}/{label}: historical book or repayment evidence is unusable.")
         for baseline in ("A", "B"):
             detail = _object(_object(evidence.get("comparisons")).get(baseline))
@@ -215,6 +243,7 @@ def _report_reasons(report, policy=None):
 def _validation_evidence(report):
     """Retain every gate input without storing all replay events and daily state."""
     scenarios = {}
+    yield_evidence = report["engineVersion"] == YIELD_ENGINE_VERSION
     for identity, row in report["scenarios"].items():
         scenarios[identity] = {
             "assumptions": row["assumptions"], "dataUsable": row["dataUsable"], "passed": row["passed"],
@@ -222,12 +251,13 @@ def _validation_evidence(report):
             "variants": {
                 label: {"metrics": {name: {"returnOnPrincipalTime": variant["metrics"][name]["returnOnPrincipalTime"]}
                                      for name in ("validation", "test")},
-                        "dataQuality": variant["dataQuality"]}
+                        "dataQuality": variant["dataQuality"],
+                        **({"versionId": variant["versionId"]} if yield_evidence else {})}
                 for label, variant in row["variants"].items()
             },
         }
     selection = report["selection"]
-    return json.loads(_canonical({
+    evidence = {
         "engineVersion": report["engineVersion"], "split": report["split"],
         "data": {"tradeCoverage": report["data"]["tradeCoverage"],
                  "bookCoverage": {name: report["data"]["bookCoverage"][name]
@@ -236,7 +266,14 @@ def _validation_evidence(report):
             "candidate", "candidatePolicy", "candidatePolicyFingerprint", "eligibleForLiveCandidate"
         )},
         "comparison": report["comparison"], "scenarios": scenarios,
-    }))
+    }
+    if yield_evidence:
+        screen = report["trainingScreen"]
+        evidence["trainingScreen"] = {
+            key: screen[key] for key in ("selected", "window", "candidatePolicyFingerprint", "positiveGain")
+        }
+        evidence["selection"]["baselinePolicyFingerprint"] = selection["baselinePolicyFingerprint"]
+    return json.loads(_canonical(evidence))
 
 
 def create_validation_certificate(store, report, policy=None):
@@ -250,15 +287,18 @@ def create_validation_certificate(store, report, policy=None):
         raise ValueError("V3.6 validation rejected: " + " ".join(reasons))
     evidence = _validation_evidence(normalized)
     certificate = {
-        "certificateVersion": 1, "engineVersion": ENGINE_VERSION, "createdAtMs": store._now_ms(),
+        "certificateVersion": 1, "engineVersion": normalized["engineVersion"], "createdAtMs": store._now_ms(),
         "policyFingerprint": normalized["selection"]["candidatePolicyFingerprint"],
         "reportDigest": _digest(normalized), "evidence": evidence, "evidenceDigest": _digest(evidence),
     }
     certificate["certificateDigest"] = _digest(certificate)
+    key = CERTIFICATE_KEY
+    if certificate["engineVersion"] == YIELD_ENGINE_VERSION:
+        key = YIELD_CERTIFICATE_PREFIX + certificate["policyFingerprint"]
     with store.transaction(immediate=True) as connection:
         connection.execute(
             """INSERT INTO schema_meta(key,value) VALUES(?,?)
-               ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (CERTIFICATE_KEY, _canonical(certificate)),
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (key, _canonical(certificate)),
         )
     return certificate
 
@@ -269,8 +309,12 @@ def validation_status(store, policy):
               "reportDigest": None, "certifiedAtMs": None}
     try:
         result["policyFingerprint"] = canonical_policy_fingerprint(policy)
+        yield_key = YIELD_CERTIFICATE_PREFIX + result["policyFingerprint"]
         with store.read_connection() as connection:
-            row = connection.execute("SELECT value FROM schema_meta WHERE key=?", (CERTIFICATE_KEY,)).fetchone()
+            row = connection.execute(
+                "SELECT value FROM schema_meta WHERE key IN (?, ?) ORDER BY key=? DESC LIMIT 1",
+                (CERTIFICATE_KEY, yield_key, yield_key),
+            ).fetchone()
         if row is None:
             result["reasons"] = ["No V3.6 validation certificate is installed."]
             return result
@@ -278,15 +322,18 @@ def validation_status(store, policy):
         reasons = result["reasons"]
         if type(certificate.get("certificateVersion")) is not int or certificate["certificateVersion"] != 1:
             reasons.append("Unsupported validation certificate version.")
-        if certificate.get("engineVersion") != ENGINE_VERSION:
+        if certificate.get("engineVersion") not in {ENGINE_VERSION, YIELD_ENGINE_VERSION}:
             reasons.append("The certificate does not use the V3.6 event engine.")
         digest_payload = {key: value for key, value in certificate.items() if key != "certificateDigest"}
         if certificate.get("certificateDigest") != _digest(digest_payload):
             reasons.append("The validation certificate digest does not match its contents.")
         evidence = _object(certificate.get("evidence"))
+        if certificate.get("engineVersion") != evidence.get("engineVersion"):
+            reasons.append("The certificate engine does not match its evidence.")
         if certificate.get("evidenceDigest") != _digest(evidence):
             reasons.append("The validation evidence digest does not match its contents.")
-        if certificate.get("policyFingerprint") != result["policyFingerprint"]:
+        candidate = _object(_object(evidence.get("selection")).get("candidatePolicy"))
+        if certificate.get("policyFingerprint") != _evidence_policy_fingerprint(policy, candidate):
             reasons.append("The active policy differs from the validation certificate.")
         if certificate.get("policyFingerprint") != _object(evidence.get("selection")).get("candidatePolicyFingerprint"):
             reasons.append("The certificate policy does not match its evidence.")

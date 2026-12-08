@@ -21,7 +21,7 @@ from Recovery import (
 )
 from StrategyV3 import QUICK_EXECUTION_CURVE
 from StrategyState import demand_confirmation_transition, period_selection_transition
-from ManualProtection import ManualProtectionStore
+from ManualProtection import ManualProtectionStore, protection_blocks_adjustment
 
 
 D = Decimal
@@ -45,6 +45,10 @@ ACCOUNT_SAMPLE_MAX_AGE_MS = 120_000
 
 
 class StateStoreError(Exception):
+    pass
+
+
+class StrategySaveConflict(StateStoreError):
     pass
 
 
@@ -1445,16 +1449,66 @@ class LendingStateStore(ManualProtectionStore):
                     return version_id
             if status in {"DRAFT", "PENDING", "ACTIVE"}:
                 connection.execute("UPDATE strategy_versions SET status = 'ARCHIVED' WHERE status = ?", (status,))
-            connection.execute(
-                """INSERT INTO strategy_versions(version_id, status, policy_json, created_at_ms, activated_at_ms)
-                   VALUES(?, ?, ?, ?, ?)
-                   ON CONFLICT(version_id) DO UPDATE SET status = excluded.status,
-                       policy_json = excluded.policy_json,
-                       activated_at_ms = CASE WHEN excluded.status = 'ACTIVE'
-                           THEN excluded.activated_at_ms ELSE strategy_versions.activated_at_ms END""",
-                (version_id, status, serialized, now, now if status == "ACTIVE" else None),
-            )
+            self._upsert_strategy(connection, version_id, status, serialized, now)
         return version_id
+
+    @staticmethod
+    def _upsert_strategy(connection, version_id, status, serialized, now):
+        connection.execute(
+            """INSERT INTO strategy_versions(version_id, status, policy_json, created_at_ms, activated_at_ms)
+               VALUES(?, ?, ?, ?, ?)
+               ON CONFLICT(version_id) DO UPDATE SET status = excluded.status,
+                   policy_json = excluded.policy_json,
+                   activated_at_ms = CASE WHEN excluded.status = 'ACTIVE'
+                       THEN excluded.activated_at_ms ELSE strategy_versions.activated_at_ms END""",
+            (version_id, status, serialized, now, now if status == "ACTIVE" else None),
+        )
+
+    @staticmethod
+    def _strategy_rows(connection):
+        rows = {"active": None, "draft": None, "pending": None}
+        for row in connection.execute("SELECT * FROM strategy_versions WHERE status IN ('ACTIVE','DRAFT','PENDING')"):
+            record = dict(row)
+            record["policy"] = json.loads(record.pop("policy_json"))
+            rows[row["status"].lower()] = record
+        return rows
+
+    def strategy_state(self):
+        with self.read_connection() as connection:
+            return self._strategy_rows(connection)
+
+    def save_dashboard_strategy(self, policy_payload, expected, *, queue, activation_details=None):
+        serialized = json.dumps(policy_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        version = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+        now = self._now_ms()
+        with self.transaction(immediate=True) as connection:
+            rows = self._strategy_rows(connection)
+            versions = {key: row["version_id"] if row else None for key, row in rows.items()}
+            active, draft, pending = (versions[key] for key in ("active", "draft", "pending"))
+            if queue and pending not in (None, version):
+                raise StrategySaveConflict("PENDING_BUSY")
+            status = "PENDING" if queue and version != active else "ACTIVE"
+            already_saved = (version == versions[status.lower()] and draft is None
+                             and (pending is None or status == "PENDING"))
+            if already_saved:
+                return rows, status, False
+            if expected != versions:
+                raise StrategySaveConflict("STRATEGY_STALE")
+            archive = ("DRAFT",) if queue else ("DRAFT", "PENDING")
+            connection.executemany("UPDATE strategy_versions SET status='ARCHIVED' WHERE status=?",
+                                   [(item,) for item in archive])
+            if version != versions[status.lower()]:
+                if status == "ACTIVE":
+                    connection.execute("UPDATE strategy_versions SET status='ARCHIVED' WHERE status='ACTIVE'")
+                self._upsert_strategy(connection, version, status, serialized, now)
+                connection.execute(
+                    """INSERT INTO strategy_events(event_type,from_version,to_version,reason,created_at_ms)
+                       VALUES(?,?,?,?,?)""",
+                    ("ACTIVATE" if status == "ACTIVE" else "QUEUE", active, version, "dashboard save", now),
+                )
+                if status == "ACTIVE" and activation_details:
+                    self._record_v36_activation(connection, {**activation_details, "strategyVersion": version}, now)
+            return self._strategy_rows(connection), status, True
 
     def promote_draft_to_pending(self):
         with self.transaction(immediate=True) as connection:
@@ -1916,19 +1970,23 @@ class LendingStateStore(ManualProtectionStore):
         """Record the cutover only after a validated live configuration activates."""
         now = int(self._now_ms() if now_ms is None else now_ms)
         with self.transaction(immediate=True) as connection:
-            existing = connection.execute(
-                "SELECT value FROM schema_meta WHERE key='release_0.3.6_activated_at_ms'"
-            ).fetchone()
-            if existing is not None:
-                return int(existing["value"])
-            connection.execute(
-                "INSERT INTO schema_meta(key,value) VALUES('release_0.3.6_activated_at_ms',?)", (str(now),)
-            )
-            connection.execute(
-                """INSERT INTO strategy_events(event_type,from_version,to_version,reason,created_at_ms)
-                   VALUES('V36_ACTIVATED','0.3.5.2',?,?,?)""",
-                (CURRENT_RELEASE, json.dumps(details or {}, ensure_ascii=False, sort_keys=True, default=str), now),
-            )
+            return self._record_v36_activation(connection, details, now)
+
+    @staticmethod
+    def _record_v36_activation(connection, details, now):
+        existing = connection.execute(
+            "SELECT value FROM schema_meta WHERE key='release_0.3.6_activated_at_ms'"
+        ).fetchone()
+        if existing is not None:
+            return int(existing["value"])
+        connection.execute(
+            "INSERT INTO schema_meta(key,value) VALUES('release_0.3.6_activated_at_ms',?)", (str(now),)
+        )
+        connection.execute(
+            """INSERT INTO strategy_events(event_type,from_version,to_version,reason,created_at_ms)
+               VALUES('V36_ACTIVATED','0.3.5.2',?,?,?)""",
+            (CURRENT_RELEASE, json.dumps(details or {}, ensure_ascii=False, sort_keys=True, default=str), now),
+        )
         return now
 
     @staticmethod
@@ -2856,7 +2914,7 @@ class LendingStateStore(ManualProtectionStore):
     ):
         now = int(now_ms if now_ms is not None else self._now_ms())
         with self.transaction(immediate=True) as connection:
-            if str(action) == "AGE_STAGE":
+            if str(action) in {"AGE_STAGE", "BORROW_DEPTH"}:
                 connection.execute(
                     """UPDATE reprice_chains
                        SET current_stage=MAX(current_stage, ?), current_offer_id=NULL,
@@ -2943,6 +3001,8 @@ class LendingStateStore(ManualProtectionStore):
             rows = connection.execute(
                 """SELECT chains.*, offers.currency AS source_currency,
                           offers.amount AS source_amount, offers.rate AS source_rate,
+                          offers.amount_original AS source_amount_original, offers.status AS source_status,
+                          offers.mts_created AS source_created_at_ms,
                           offers.rate_real AS source_rate_real, offers.period AS source_period,
                           offers.offer_type AS source_offer_type,
                           offers.display_type AS source_display_type,
@@ -2957,7 +3017,31 @@ class LendingStateStore(ManualProtectionStore):
                    ORDER BY chains.last_reprice_at_ms, chains.updated_at_ms, chains.chain_key""",
                 (str(strategy_version),),
             ).fetchall()
-        return [dict(row) for row in rows]
+            pending = [dict(row) for row in rows]
+            depth = {row["pending_source_offer_id"]: row for row in pending
+                     if row["pending_action"] == "BORROW_DEPTH" and row["source_status"] == "CLOSED"}
+            if depth:
+                fills = defaultdict(lambda: D("0"))
+                earliest = min(int(row["source_created_at_ms"] or 0) for row in depth.values())
+                slots = ",".join("?" for _ in depth)
+                for trade in connection.execute(
+                    f"SELECT offer_id, amount FROM funding_trades WHERE currency='USD' AND managed=1 AND mts>=? "
+                    f"AND offer_id IN ({slots})", (earliest, *depth),
+                ):
+                    fills[trade["offer_id"]] += abs(D(trade["amount"]))
+                for offer_id, row in depth.items():
+                    unfilled = max(D("0"), D(row["source_amount_original"]) - fills[offer_id])
+                    row["source_amount"] = _decimal_text(min(D(row["source_amount"]), unfilled))
+        return pending
+
+    def close_depth_reprice(self, chain_key, now_ms):
+        with self.transaction(immediate=True) as connection:
+            connection.execute(
+                """UPDATE reprice_chains SET status='CLOSED', pending_action=NULL, pending_target_rate=NULL,
+                          pending_source_offer_id=NULL, updated_at_ms=?
+                   WHERE chain_key=? AND status='ACTIVE' AND pending_action='BORROW_DEPTH'""",
+                (int(now_ms), str(chain_key)),
+            )
 
     def bind_reprice_replacement_chain(self, chain_key, offer_id, effective_rate, now_ms=None):
         now = int(now_ms if now_ms is not None else self._now_ms())
@@ -3172,7 +3256,8 @@ class LendingStateStore(ManualProtectionStore):
     def adopt_external_offers(self, offers, strategy_version, now_ms=None, safety_reason=None):
         """Persist explicit preflight-approved ownership without touching the exchange."""
         allowed = {"disabled_type", "hidden_disabled", "period_not_allowed", "below_new_floor", "funding_cap_exceeded"}
-        if safety_reason and not set(safety_reason.split("+")).issubset(allowed):
+        reasons = set(safety_reason.split("+")) if safety_reason else set()
+        if not reasons.issubset(allowed):
             raise ValueError("unsupported manual protection override")
         adopted = []
         now = self._now_ms() if now_ms is None else int(now_ms)
@@ -3183,7 +3268,7 @@ class LendingStateStore(ManualProtectionStore):
                 confirmed = connection.execute(
                     "SELECT state FROM external_takeover_state WHERE offer_id=?", (raw_id,)
                 ).fetchone()
-                if ((protection and protection["protected"] and not safety_reason)
+                if (protection_blocks_adjustment(protection, reasons)
                         or not confirmed or confirmed["state"] != 'CONFIRMED'):
                     continue
                 offer = connection.execute(

@@ -2,12 +2,17 @@
 
 import json
 import os
+import sys
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, ROOT)
+from Configuration import strategy_v3_api_values  # noqa: E402
+from StrategyV3 import StrategyPolicyV3  # noqa: E402
+
 WWW = os.path.join(ROOT, "www")
 FIXTURE_NOW_MS = int(time.time() * 1000)
 FIXTURE_LAST_UPDATE = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -55,6 +60,7 @@ CONFIG = {
 }
 
 V3_POLICY = {
+    **strategy_v3_api_values(StrategyPolicyV3()),
     "short_share": "50",
     "medium_share": "30",
     "long_share": "20",
@@ -64,9 +70,9 @@ V3_POLICY = {
     "short_floor_apr": "6",
     "medium_floor_apr": "8",
     "long_floor_apr": "10",
-    "short_periods": "2-7",
-    "medium_periods": "7-30",
-    "long_periods": "30-120",
+    "short_periods": [2, 7],
+    "medium_periods": [14, 30],
+    "long_periods": [120],
     "max_lend_amount": None,
     "max_lend_percent": "100",
     "max_pool_shift": "10",
@@ -456,11 +462,11 @@ def preflight_payload():
         "summary": {
             "strategyVersion": 3,
             "strategySource": "SQLITE_ACTIVE",
-            "activeStrategyVersion": "fixture-active-v3",
-            "policyHash": "fixture-active-v3",
+            "activeStrategyVersion": CONFIG["strategyV3State"]["active"]["version_id"],
+            "policyHash": CONFIG["strategyV3State"]["active"]["version_id"],
             "enabledOrderTypes": ["LIMIT"],
             "onlyLimit": True,
-            "policy": dict(V3_POLICY),
+            "policy": dict(CONFIG["strategyV3"]),
             "accountSnapshot": {
                 "source": "REAL_ACCOUNT",
                 "timestamp": 1784391608000,
@@ -575,6 +581,7 @@ class FixtureHandler(SimpleHTTPRequestHandler):
                 {
                     "ok": True,
                     "runtime": {"mode": "LIVE" if CONTROL["running"] else "PAUSED"},
+                    "process": CONTROL,
                     "displayMode": "PENDING" if state["pending"] else ("LIVE" if CONTROL["running"] else "PAUSED"),
                     "activeStrategy": state["active"],
                     "draftStrategy": state["draft"],
@@ -702,6 +709,24 @@ class FixtureHandler(SimpleHTTPRequestHandler):
                     },
                 }
             )
+        if path == "/api/strategy/v3/save":
+            policy = dict(payload["strategyV3"])
+            running = bool(CONTROL["running"])
+            status = "PENDING" if running else "ACTIVE"
+            record = {"version_id": "fixture-saved-v3", "status": status, "policy": policy}
+            rows = CONFIG["strategyV3State"]
+            rows[status.lower()] = record
+            rows["draft"] = CONFIG["strategyV3Draft"] = None
+            if running:
+                CONFIG["strategyV3Pending"] = policy
+            else:
+                rows["pending"] = CONFIG["strategyV3Pending"] = None
+                CONFIG["strategyV3"] = policy
+            return self.send_json({
+                "ok": True, "status": status, "versionId": record["version_id"], "strategy": record,
+                "policy": policy, "workerRunning": running,
+                "strategyVersions": {key: row["version_id"] if row else None for key, row in rows.items()},
+            })
         if path == "/api/strategy/v3/draft":
             CONFIG["strategyV3Draft"] = dict(payload.get("strategyV3", {}))
             draft = {

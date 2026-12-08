@@ -20,7 +20,7 @@ from AppContext import AppContext
 from ExchangeModels import (
     funding_offer_effective_rate, parse_account_rows, parse_funding_stats, parse_funding_trades, parse_loan_rows,
 )
-from StateStore import LendingStateStore, StateStoreError
+from StateStore import LendingStateStore, StateStoreError, StrategySaveConflict
 from RuntimeV3 import (
     LendingRuntimeV3,
     build_active_credit_dashboard,
@@ -31,16 +31,16 @@ from RuntimeV3 import (
     parse_wallet_rows_v3,
 )
 from MarketDataStream import BitfinexMarketDataHub, websocket_dependency_available
+from ManualProtection import protection_blocks_adjustment
 from Recovery import WORKER_HEARTBEAT_TIMEOUT_MS, classify_runtime_error
 from StrategyV3 import (
     USD_ORDER_CHUNK,
     build_market_signals_v3,
-    gross_daily_floor,
     json_decimal,
     pool_for_period,
     policy_v3_to_json,
     policy_v3_with_overrides,
-    rate_below_floor,
+    rate_below_pool_floor,
     replay_strategy_v3,
     validate_policy_v3,
 )
@@ -271,6 +271,7 @@ def parse_args(argv=None):
     parser.add_argument("--dashboard", action="store_true", help="start only the local web dashboard")
     parser.add_argument("--live", action="store_true", help="submit and cancel real Bitfinex funding offers")
     parser.add_argument("--confirmed-preflight", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--expected-active-strategy", help=argparse.SUPPRESS)
     parser.add_argument("--once", action="store_true", help="run one cycle and exit")
     parser.add_argument(
         "--migrate-legacy", action="store_true", help="offline one-time migration of legacy ownership state"
@@ -281,9 +282,14 @@ def parse_args(argv=None):
     parser.add_argument(
         "--evaluate-strategy", action="store_true", help="run the offline chronological strategy evaluation"
     )
-    parser.add_argument(
+    validation = parser.add_mutually_exclusive_group()
+    validation.add_argument(
         "--apply-validated-v36", metavar="REPORT_JSON",
         help="offline: verify the complete V3.6 evidence and activate its exact candidate policy",
+    )
+    validation.add_argument(
+        "--apply-validated-yield", metavar="REPORT_JSON",
+        help="offline: verify the complete yield evidence and activate its exact candidate policy",
     )
     parser.add_argument("--research-days", type=int, default=90, help="number of days used for backfill/evaluation")
     parser.add_argument("--principal", default="10000", help="offline evaluation principal in USD")
@@ -406,6 +412,7 @@ def load_v3_market_context(client, policy, now_ms):
     except Exception as exc:
         book = []
         warnings.append(f"Funding Book 不可用：{exc}")
+    book_received = time.monotonic()
     try:
         trades = parse_funding_trades(
             client.funding_trades("fUSD", start=now_ms - 7 * 86_400_000, end=now_ms, limit=10000, sort=-1)
@@ -418,7 +425,10 @@ def load_v3_market_context(client, policy, now_ms):
     except Exception as exc:
         stats = []
         warnings.append(f"Funding Stats 不可用：{exc}")
-    return book, trades, stats, build_market_signals_v3(book, trades, stats, policy, now_ms), warnings
+    signals = build_market_signals_v3(book, trades, stats, policy, now_ms)
+    if policy.uses_borrow_depth:
+        signals["borrowDepthFresh"] = bool(book and time.monotonic() - book_received < 60)
+    return book, trades, stats, signals, warnings
 
 
 strategy_preview_tokens = {}
@@ -633,12 +643,9 @@ def v3_offer_violations(offer, policy, frr_daily_rate=None):
         violations.append("hidden_disabled")
     if pool not in {"short", "medium", "long"} or int(offer.get("period") or 0) not in policy.periods(pool):
         violations.append("period_not_allowed")
-    floor_apr = policy.floor_apr(pool) if pool in {"short", "medium", "long"} else None
-    if floor_apr is not None:
-        fee = policy.hidden_fee_rate if hidden else policy.normal_fee_rate
-        effective = funding_offer_effective_rate(offer, frr_daily_rate)
-        if effective is not None and rate_below_floor(effective, gross_daily_floor(floor_apr, fee)):
-            violations.append("below_new_floor")
+    effective = funding_offer_effective_rate(offer, frr_daily_rate)
+    if rate_below_pool_floor(effective, policy, pool, hidden=hidden):
+        violations.append("below_new_floor")
     return violations
 
 
@@ -685,8 +692,100 @@ def stats_v3_payload(store):
     }
 
 
+def _strategy_versions(rows):
+    return {key: record["version_id"] if record else None for key, record in rows.items()}
+
+
+def commit_dashboard_strategy(config_path, payload, app_context=None, *, require_live_floors=True):
+    context = process_context(config_path, app_context)
+    expected = payload.get("expectedVersions")
+    proposed = payload.get("strategyV3")
+    if (not isinstance(proposed, dict) or not isinstance(expected, dict)
+            or expected.keys() != {"active", "draft", "pending"}
+            or not isinstance(expected["active"], str)
+            or any(value is not None and not isinstance(value, str) for value in expected.values())):
+        raise ApiRequestError("缺少策略参数或策略版本，请刷新策略页", "INVALID_STRATEGY_REQUEST")
+    state = context.process_state
+    if not state.lock.acquire(blocking=False):
+        raise ApiRequestError("机器人正在启动、停止或保存，请稍后重试", "STRATEGY_BUSY", 409)
+    lease = LiveProcessLock(context.live_lock_path)
+    try:
+        queue = controlled_bot_running(config_path, context)
+        if queue:
+            inspection = LiveProcessLock.inspect(context.live_lock_path)
+            metadata = inspection["metadata"]
+            if (not inspection["locked"] or metadata.get("role") != "live_worker"
+                    or os.path.normcase(metadata.get("configPath", "")) != os.path.normcase(context.config_path)
+                    or (state.process is not None and state.process.poll() is None
+                        and state.process.pid != metadata.get("pid"))):
+                raise ApiRequestError("机器人正在切换运行状态，请稍后重试", "STRATEGY_BUSY", 409)
+        elif not lease.acquire(config_path, {"role": "strategy_save"}):
+            raise ApiRequestError("机器人正在切换运行状态，请稍后重试", "STRATEGY_BUSY", 409)
+        store, settings = v3_store_for_config(config_path)
+        ensure_active_strategy_v3(store, settings)
+        current = store.strategy_state()["active"]
+        active_policy = strategy_v3_from_record(current)
+        try:
+            policy = strategy_v3_from_api_payload(proposed, base=active_policy)
+            validate_policy_v3(policy, require_live_floors=require_live_floors or queue)
+        except (ConfigError, ValueError, TypeError, ArithmeticError) as exc:
+            raise ApiRequestError(f"策略未保存，请检查参数：{exc}", "INVALID_STRATEGY") from exc
+        activation_details = None
+        if policy.requires_validation:
+            from V36Validation import validation_status
+
+            gate = validation_status(store, policy)
+            if not gate["approved"]:
+                raise ApiRequestError("候选策略尚未通过真实数据验收", "V36_VALIDATION_REQUIRED", 409, details=gate)
+            activation_details = {"reportDigest": gate.get("reportDigest")}
+        serialized = (current["policy"] if strategy_v3_semantically_equal(policy, active_policy)
+                      else json_decimal(vars(policy)))
+        try:
+            rows, status, changed = store.save_dashboard_strategy(
+                serialized, expected, queue=queue, activation_details=activation_details,
+            )
+        except StrategySaveConflict as exc:
+            code = str(exc)
+            message = (
+                "已有另一份策略等待安全切换，本次修改仍保留在表单中"
+                if code == "PENDING_BUSY"
+                else "策略已在其他页面更新，表单保留本次修改。点「放弃修改」可载入新版。"
+            )
+            raise ApiRequestError(message, code, 409) from exc
+        if changed:
+            state.preflight = None
+        record = rows[status.lower()]
+        response = {
+            "status": status,
+            "versionId": record["version_id"],
+            "strategy": record,
+            "policy": strategy_v3_api_values(strategy_v3_from_record(record)),
+            "strategyVersions": _strategy_versions(rows),
+            "workerRunning": queue,
+        }
+        if status == "ACTIVE" and not queue and not strategy_v3_semantically_equal(settings.strategy_v3, policy):
+            try:
+                mirror_active_strategy_v3(config_path, policy)
+            except (OSError, ConfigError):
+                response["mirrorWarning"] = "策略已写入 SQLite，可运行预检。配置文件镜像未更新。"
+        return response
+    finally:
+        try:
+            lease.release()
+        finally:
+            state.lock.release()
+
+
 def save_strategy_v3_draft(config_path, payload, app_context=None):
-    now = app_context.now if app_context is not None else time.time
+    context = process_context(config_path, app_context)
+    with context.process_state.lock:
+        result = _save_strategy_v3_draft(config_path, payload, context.now)
+        if result["status"] == "DRAFT":
+            context.process_state.preflight = None
+        return result
+
+
+def _save_strategy_v3_draft(config_path, payload, now):
     _prune_strategy_tokens(now())
     store, settings = v3_store_for_config(config_path)
     active, active_policy = ensure_active_strategy_v3(store, settings)
@@ -744,8 +843,9 @@ def apply_strategy_v3_draft(config_path, payload, client_factory=None, app_conte
     _prune_strategy_tokens(app_context.now())
     client_factory = client_factory or app_context.client_factory or Bitfinex
     store, settings = v3_store_for_config(config_path)
-    active, _ = ensure_active_strategy_v3(store, settings)
-    draft = store.strategy("DRAFT")
+    ensure_active_strategy_v3(store, settings)
+    rows = store.strategy_state()
+    active, draft = rows["active"], rows["draft"]
     if draft is None:
         return {"status": "UNCHANGED", "strategy": active, "versionId": active["version_id"]}
     draft_version = str(payload.get("draftVersionId") or "")
@@ -759,12 +859,12 @@ def apply_strategy_v3_draft(config_path, payload, client_factory=None, app_conte
     if draft_version != draft["version_id"] or context["draftVersionId"] != draft["version_id"]:
         raise ApiRequestError("待应用草稿与已确认版本不一致", "PREVIEW_STALE", 409)
     draft_policy = strategy_v3_from_record(draft)
-    if draft_policy.quick_pricing_mode == "EXECUTABLE_PREMIUM_V1":
+    if draft_policy.requires_validation:
         from V36Validation import validation_status
 
         gate = validation_status(store, draft_policy)
         if not gate["approved"]:
-            raise ApiRequestError("V3.6 候选尚未通过真实数据验收", "V36_VALIDATION_REQUIRED", 409, details=gate)
+            raise ApiRequestError("候选策略尚未通过真实数据验收", "V36_VALIDATION_REQUIRED", 409, details=gate)
     refreshed = strategy_v3_preview(
         config_path,
         {"strategyV3": strategy_v3_api_values(draft_policy)},
@@ -779,15 +879,12 @@ def apply_strategy_v3_draft(config_path, payload, client_factory=None, app_conte
             409,
             details={"preview": refreshed},
         )
-    if controlled_bot_running(config_path, app_context) or store.runtime()["mode"] == "LIVE":
-        strategy = store.promote_draft_to_pending()
-        return {"status": "PENDING", "strategy": strategy}
-    store.promote_draft_to_pending()
-    strategy = store.activate_pending_strategy(reason="activated while live process stopped")
-    if draft_policy.quick_pricing_mode == "EXECUTABLE_PREMIUM_V1":
-        store.record_v36_activation({"strategyVersion": strategy["version_id"]})
-    mirror_active_strategy_v3(config_path, strategy_v3_from_record(strategy))
-    return {"status": "ACTIVE", "strategy": strategy}
+    return commit_dashboard_strategy(
+        config_path,
+        {"strategyV3": strategy_v3_api_values(draft_policy), "expectedVersions": _strategy_versions(rows)},
+        app_context,
+        require_live_floors=False,
+    )
 
 
 def discard_strategy_v3_draft(config_path, app_context=None):
@@ -1213,7 +1310,7 @@ def evaluate_live_preflight(config_path, client_factory=None, context=None):
         "strategy_state",
         "策略版本状态",
         clean_state,
-        "没有未应用草稿或待切换策略" if clean_state else "存在 DRAFT 或 PENDING；请先应用或放弃后再启动",
+        "生效策略已就绪" if clean_state else "还有旧草稿或待切换策略，请在策略页保存策略或放弃后重新预检",
     )
     if not strategy_v3_semantically_equal(settings.strategy_v3, policy):
         warnings.append(
@@ -1308,7 +1405,7 @@ def evaluate_live_preflight(config_path, client_factory=None, context=None):
     incompatible_external = []
     for offer in snapshot["offers"]:
         violations = v3_offer_violations(offer, policy, signals.get("frr_daily_rate"))
-        if not violations:
+        if not violations or protection_blocks_adjustment(offer.get("manualProtection"), violations):
             continue
         item = {**json_decimal(offer), "display_type": v3_offer_display_type(offer), "violations": violations}
         (incompatible_managed if offer.get("managed") else incompatible_external).append(item)
@@ -1346,7 +1443,9 @@ def evaluate_live_preflight(config_path, client_factory=None, context=None):
             {
                 "code": "INCOMPATIBLE_EXTERNAL_OFFERS",
                 "message": (
-                    f"发现 {len(incompatible_external)} 笔外部挂单不符合策略；机器人不会撤销，但会计入资金上限。"
+                    f"发现 {len(incompatible_external)} 笔外部挂单不符合策略，撤单前仍需两次账户快照确认。"
+                    if policy.adopt_external_offers
+                    else f"发现 {len(incompatible_external)} 笔外部挂单不符合策略，仍会计入资金上限。"
                 ),
             }
         )
@@ -1478,6 +1577,17 @@ def create_controlled_bot_preflight(config_path, client_factory=None, now=None, 
             )
         elif can_start:
             summary = result.get("summary", {})
+            store, _ = v3_store_for_config(config_path)
+            rows = store.strategy_state()
+            if (config_sha256(config_path) != digest_after or rows["draft"] or rows["pending"]
+                    or not rows["active"] or rows["active"]["version_id"] != summary.get("activeStrategyVersion")):
+                response["canStart"] = False
+                response["preflightId"] = None
+                response["checks"].append({
+                    "id": "strategy_changed", "label": "策略版本稳定性", "status": "fail",
+                    "detail": "策略在预检过程中已更新，请对新版本重新运行预检",
+                })
+                return response
             state.preflight = {
                 "preflightId": preflight_id,
                 "expiresAt": expires_at,
@@ -1499,9 +1609,9 @@ def consume_controlled_bot_preflight(config_path, preflight_id, now=None, contex
     context = process_context(config_path, context)
     state = context.process_state
     current = state.preflight
-    state.preflight = None
     if not current or not preflight_id or current["preflightId"] != preflight_id:
         raise ConfigError("预检令牌无效或已使用，请重新运行预检")
+    state.preflight = None
     checked_at = context.now() if now is None else float(now)
     if checked_at > current["expiresAt"]:
         raise ConfigError("预检已过期，请重新运行预检")
@@ -1510,7 +1620,7 @@ def consume_controlled_bot_preflight(config_path, preflight_id, now=None, contex
     store, settings = v3_store_for_config(config_path)
     active, policy = ensure_active_strategy_v3(store, settings)
     if store.strategy("DRAFT") is not None or store.strategy("PENDING") is not None:
-        raise ConfigError("预检后出现 DRAFT 或 PENDING 策略，请先应用或放弃并重新预检")
+        raise ConfigError("预检后出现草稿或待切换策略，请在策略页保存或放弃后重新预检")
     if active["version_id"] != current.get("activeStrategyVersion"):
         raise ConfigError("ACTIVE 策略在预检后发生变化，请重新运行预检")
     if strategy_v3_version_id(policy) != current.get("policyHash"):
@@ -1543,7 +1653,7 @@ def consume_controlled_bot_preflight(config_path, preflight_id, now=None, contex
         raise ConfigError("待接管外部挂单集合在预检后发生变化，请重新运行预检")
     # Starting a worker never substitutes for two authoritative observations.
     # The worker persists protection and adopts eligible offers after confirmation.
-    return {"adoptedOfferIds": [], "queuedOfferIds": current_ids}
+    return {"adoptedOfferIds": [], "queuedOfferIds": current_ids, "activeStrategyVersion": active["version_id"]}
 
 
 def start_controlled_bot(config_path, status_path, preflight_id, context=None, preserve_recovery=False):
@@ -1552,7 +1662,7 @@ def start_controlled_bot(config_path, status_path, preflight_id, context=None, p
     with state.lock:
         if controlled_bot_running(config_path, context):
             raise ConfigError("机器人已在运行")
-        consume_controlled_bot_preflight(config_path, preflight_id, context=context)
+        confirmed = consume_controlled_bot_preflight(config_path, preflight_id, context=context)
         store, _ = v3_store_for_config(config_path)
         # A restart must never discard a durable recovery episode.  The new
         # worker first obtains authoritative snapshots and only resumes writes
@@ -1574,6 +1684,8 @@ def start_controlled_bot(config_path, status_path, preflight_id, context=None, p
             "--no-server",
             "--live",
             "--confirmed-preflight",
+            "--expected-active-strategy",
+            confirmed["activeStrategyVersion"],
             "--json",
             status_path,
             "--jsonsize",
@@ -1795,6 +1907,7 @@ def make_dashboard_handler(directory, config_path, status_path, build_id=None, c
         store_for_config=v3_store_for_config,
         stats_payload=stats_v3_payload,
         strategy_preview=strategy_v3_preview,
+        save_strategy=commit_dashboard_strategy,
         save_strategy_draft=save_strategy_v3_draft,
         apply_strategy_draft=apply_strategy_v3_draft,
         discard_strategy_draft=discard_strategy_v3_draft,
@@ -1964,17 +2077,32 @@ def run_offline_commands(args, settings, context):
     ensure_offline_database_access(context)
     store = LendingStateStore(context.state_db_path, clock=context.now)
     results = {}
-    if getattr(args, "apply_validated_v36", None):
-        from V36Validation import create_validation_certificate
+    yield_report = getattr(args, "apply_validated_yield", None)
+    report_path = yield_report or getattr(args, "apply_validated_v36", None)
+    if report_path:
+        from V36Validation import (
+            ENGINE_VERSION, YIELD_ENGINE_VERSION, canonical_policy_fingerprint, create_validation_certificate,
+        )
 
-        with open(args.apply_validated_v36, encoding="utf-8") as evidence:
+        with open(report_path, encoding="utf-8") as evidence:
             report = json.load(evidence)
+        if report.get("engineVersion") != (YIELD_ENGINE_VERSION if yield_report else ENGINE_VERSION):
+            raise ValueError("Validation report engine does not match the requested activation command")
         candidate = policy_v3_with_overrides(StrategyPolicyV3(), report["selection"]["candidatePolicy"])
         validate_policy_v3(candidate, require_live_floors=True)
         active = store.strategy("ACTIVE")
         base = strategy_v3_from_record(active) if active else settings.strategy_v3
-        unchanged = set(vars(base)) - {"quick_pricing_mode", "quick_start_premium_apr_points"}
+        changes = {"quick_pricing_mode", "quick_start_premium_apr_points"}
+        if yield_report:
+            current_fingerprint = canonical_policy_fingerprint(base)
+            if current_fingerprint not in {report["selection"].get("baselinePolicyFingerprint"),
+                                           canonical_policy_fingerprint(candidate)}:
+                raise ValueError("Current strategy differs from the yield report baseline")
+            changes.update((*strategy_layer.BORROW_DEPTH_POLICY_FIELDS, "short_share", "medium_share", "long_share"))
+        unchanged = set(vars(base)) - changes
         if any(getattr(base, name) != getattr(candidate, name) for name in unchanged):
+            if yield_report:
+                raise ValueError("Yield activation cannot change floors, limits or other untested controls")
             raise ValueError("V3.6 activation cannot change allocation, floors, limits or other existing controls")
         certificate = create_validation_certificate(store, report, candidate)
         version = store.save_strategy(json_decimal(vars(candidate)), status="PENDING")
@@ -1983,7 +2111,7 @@ def run_offline_commands(args, settings, context):
             activated = store.activate_pending_strategy(reason="V3.6 complete evidence gate passed")
         store.record_v36_activation({"strategyVersion": version, "reportDigest": certificate["reportDigest"]})
         mirror_active_strategy_v3(context.config_path, candidate)
-        results["v36Activation"] = {
+        results["yieldActivation" if yield_report else "v36Activation"] = {
             "strategyVersion": activated["version_id"], "reportDigest": certificate["reportDigest"],
         }
     if args.migrate_legacy:
@@ -2013,7 +2141,8 @@ def run_offline_commands(args, settings, context):
 def main(argv=None):
     args = parse_args(argv)
     offline_requested = any((
-        args.migrate_legacy, args.backfill_market_data, args.evaluate_strategy, args.apply_validated_v36,
+        args.migrate_legacy, args.backfill_market_data, args.evaluate_strategy,
+        args.apply_validated_v36, args.apply_validated_yield,
     ))
     project_root = os.path.abspath(os.path.dirname(__file__))
     args.config = AppContext.for_project(project_root, config_path=args.config).config_path
@@ -2096,6 +2225,10 @@ def main(argv=None):
         for check in failed_checks:
             log.log(f"实盘预检失败：{check['label']} — {check['detail']}")
         return 1
+    preflight_version = preflight["summary"]["activeStrategyVersion"]
+    if args.expected_active_strategy and preflight_version != args.expected_active_strategy:
+        log.log("实盘启动被拒绝：已保存策略与确认启动的版本不一致，请重新预检。")
+        return 1
     for warning in preflight["warnings"]:
         log.log("实盘预检警告：" + warning["message"])
     if not args.confirmed_preflight:
@@ -2116,7 +2249,11 @@ def main(argv=None):
     diagnostics.worker_started()
     client = Bitfinex(settings.api_key, settings.api_secret, diagnostics=diagnostics)
     state_store_v3 = LendingStateStore(settings.state_db_file, clock=context.now)
-    _, active_policy = ensure_active_strategy_v3(state_store_v3, settings)
+    active, active_policy = ensure_active_strategy_v3(state_store_v3, settings)
+    if active["version_id"] != preflight_version or state_store_v3.strategy("DRAFT") is not None:
+        live_lock.release()
+        log.log("实盘启动被拒绝：预检后策略状态已变化，请重新预检。")
+        return 1
     # Preserve a durable protected PAUSED across process restarts so bootstrap can reconcile
     # the uncertain exchange write from authoritative account data. Normal
     # PAUSED starts still transition directly to LIVE after the confirmed preflight.

@@ -4,8 +4,8 @@
     if (!(await (window.mikaBuildReady || Promise.resolve(false)))) return;
 
     const state = {
-        policy: null, runtime: null, preview: null, previewPolicy: null, dirty: false,
-        draftVersionId: null, applyToken: null, statistics: null,
+        policy: null, versions: null, dirty: false, saving: false, running: null,
+        editRevision: 0, loadSequence: 0, previewSequence: 0, pendingSaveVersion: null, statistics: null,
     };
     const byId = (id) => document.getElementById(id);
     const dashboardCsrf = document.querySelector('meta[name="mika-dashboard-csrf"]')?.content || "";
@@ -150,9 +150,9 @@
         surface.innerHTML = `
             <div class="v3-mode-bar">
                 <div><span>运行模式</span><strong id="v3Mode">PAUSED</strong></div>
-                <div><span>ACTIVE</span><strong id="v3ActiveVersion">--</strong></div>
-                <div><span>DRAFT</span><strong id="v3DraftVersion">--</strong></div>
-                <div><span>PENDING</span><strong id="v3PendingVersion">--</strong></div>
+                <div><span>生效版本</span><strong id="v3ActiveVersion">--</strong></div>
+                <div id="v3DraftIndicator" hidden><span>旧草稿</span><strong id="v3DraftVersion">--</strong></div>
+                <div><span>待切换版本</span><strong id="v3PendingVersion">--</strong></div>
                 <div><span>账户快照</span><strong id="v3AccountSource">--</strong></div>
                 <div><span>市场行情</span><strong id="v3MarketSource">--</strong></div>
                 <div><span>市场状态</span><strong id="v3Regime">--</strong></div>
@@ -161,11 +161,11 @@
                 <div class="v3-mode-actions">
                     <button id="v3PauseButton" class="button secondary" type="button">暂停</button>
                     <button id="v3ReplayButton" class="button secondary" type="button">回放</button>
-                    <button id="v3LiveButton" class="button danger" type="button">实盘预检</button>
                 </div>
             </div>
+            <p id="v3RuntimeMessage" hidden></p>
             <div class="v3-workspace">
-                <form id="v3StrategyForm" class="v3-editor"></form>
+                <form id="v3StrategyForm" class="v3-editor" inert></form>
                 <aside class="v3-monitor" aria-live="polite">
                     <section><h2>实时市场</h2><dl class="v3-metrics">
                         <div><dt>FRR日利率</dt><dd id="v3Frr">--</dd></div>
@@ -175,7 +175,7 @@
                         <div><dt>组合本金</dt><dd id="v3Principal">--</dd></div>
                         <div><dt>计划订单</dt><dd id="v3PlanCount">--</dd></div>
                     </dl></section>
-                    <section><h2>计划分布</h2><div id="v3PlanList" class="v3-plan-list"><p>等待预览</p></div></section>
+                    <section><h2>计划分布</h2><p id="v3PreviewMessage" role="status"></p><div id="v3PlanList" class="v3-plan-list"><p>可预览策略影响</p></div></section>
                     <section>
                         <div class="v3-stats-heading">
                             <h2>实际统计</h2>
@@ -215,11 +215,11 @@
         }
         const actions = document.createElement("div");
         actions.className = "v3-form-actions";
-        actions.innerHTML = `<p id="v3FormMessage" role="status">等待载入 v3 配置</p><div>
-            <button id="v3PreviewButton" class="button secondary" type="button">重新计算</button>
-            <button id="v3DiscardButton" class="button secondary" type="button">放弃草稿</button>
-            <button class="button primary" type="submit">保存草稿</button>
-            <button id="v3ApplyButton" class="button danger" type="button">应用策略</button>
+        actions.innerHTML = `<section><p id="v3FormMessage" role="status">正在载入策略…</p><p id="v3FormSummary"></p></section><div>
+            <button id="v3PreviewButton" class="button secondary" type="button">预览影响</button>
+            <button id="v3DiscardButton" class="button secondary" type="button">放弃修改</button>
+            <button id="v3SaveButton" class="button primary" type="submit">保存策略</button>
+            <button id="v3LiveButton" class="button danger" type="button">实盘预检</button>
         </div>`;
         form.append(actions);
     }
@@ -344,7 +344,20 @@
         input("hidden_max_share").disabled = !input("enable_hidden").checked;
         const poolTotal = numberValue("short_share") + numberValue("medium_share") + numberValue("long_share");
         const layerTotal = numberValue("quick_share") + numberValue("balanced_share") + numberValue("high_share");
-        byId("v3FormMessage").textContent = `资金池 ${poolTotal}% · 成交层 ${layerTotal}%${state.dirty ? " · 未保存" : ""}`;
+        byId("v3FormSummary").textContent = `资金池 ${poolTotal}% · 成交层 ${layerTotal}%${state.dirty ? " · 有未保存修改" : ""}`;
+        updateActions();
+    }
+
+    function updateActions() {
+        const discard = byId("v3DiscardButton");
+        const draft = Boolean(state.versions?.draft);
+        const pending = Boolean(state.versions?.pending);
+        const waiting = state.saving || !state.versions;
+        byId("v3SaveButton").disabled = waiting;
+        byId("v3PreviewButton").disabled = waiting;
+        byId("v3LiveButton").disabled = waiting || state.dirty || state.running !== false || draft || pending;
+        discard.disabled = waiting || !(state.dirty || draft || (pending && state.running === false));
+        discard.textContent = state.dirty ? "放弃修改" : draft ? "放弃草稿" : pending ? "撤销待切换" : "放弃修改";
     }
 
     function percentDaily(value) {
@@ -410,7 +423,6 @@
     }
 
     function renderPreview(data) {
-        state.preview = data;
         const signals = data.signals || {};
         const plan = data.plan || {};
         byId("v3Regime").textContent = signals.regime || "--";
@@ -465,19 +477,22 @@
         }
     }
 
-    function renderRuntime(data, status) {
-        const runtime = data.runtime || {};
-        state.runtime = runtime;
-        byId("v3Mode").textContent = data.displayMode || runtime.mode || "PAUSED";
+    function renderVersions(versions) {
         for (const [id, version] of [
-            ["v3ActiveVersion", data.activeStrategy?.version_id],
-            ["v3DraftVersion", data.draftStrategy?.version_id],
-            ["v3PendingVersion", data.pendingStrategy?.version_id],
+            ["v3ActiveVersion", versions.active], ["v3DraftVersion", versions.draft], ["v3PendingVersion", versions.pending],
         ]) {
             const element = byId(id);
             element.textContent = version || "--";
             element.title = version || "";
         }
+        byId("v3DraftIndicator").hidden = !versions.draft;
+    }
+
+    function renderRuntime(data, status) {
+        const runtime = data.runtime || status.runtime || {};
+        const processRunning = data.process?.running ?? status.process?.running;
+        if (typeof processRunning === "boolean") state.running = processRunning;
+        byId("v3Mode").textContent = data.displayMode || runtime.mode || "PAUSED";
         const market = status?.market || {};
         const marketData = status?.marketData || data.marketSnapshot || {};
         renderPeriodSelection(
@@ -504,8 +519,10 @@
         const dust = status?.strategyV3?.dustConsolidation || {};
         const takeoverRows = status?.strategyV3?.externalTakeover?.offers || [];
         const activeTakeovers = takeoverRows.filter((row) => !["CLOSED", "ERROR"].includes(row.state));
+        const message = byId("v3RuntimeMessage");
+        message.textContent = "";
         if (runtime.mode === "PAUSED" && runtime.safe_reason) {
-            byId("v3FormMessage").textContent = `PAUSED：${runtime.safe_reason}`;
+            message.textContent = `PAUSED：${runtime.safe_reason}`;
         } else if (dust.state && dust.state !== "IDLE") {
             const labels = {
                 PLANNED: "小额余额等待合并",
@@ -514,26 +531,15 @@
                 SUBMITTING: `正在按 ${dust.target_period || "当前赢家"} 天重新挂出`,
                 AMBIGUOUS: "小额复投写入待安全对账",
             };
-            byId("v3FormMessage").textContent = labels[dust.state] || `小额复投：${dust.state}`;
+            message.textContent = labels[dust.state] || `小额复投：${dust.state}`;
         } else if ((status?.openOffers || []).some((offer) => offer.manualProtection?.protected)) {
             const count = status.openOffers.filter((offer) => offer.manualProtection?.protected).length;
-            byId("v3FormMessage").textContent = `手动挂单保护中：${count} 笔 · 两小时后接管剩余挂单 · 安全规则可提前处理`;
+            message.textContent = `手动挂单保护中：${count} 笔 · 自最近一次手动操作起保护 45 分钟 · 仅低于利率底线可提前撤单`;
         } else if (activeTakeovers.length) {
-            byId("v3FormMessage").textContent = `外部挂单接管中：${activeTakeovers.length} 笔`;
+            message.textContent = `外部挂单接管中：${activeTakeovers.length} 笔`;
         }
-        byId("v3ApplyButton").disabled = !data.draftStrategy;
-        const canDiscardPending = Boolean(
-            data.pendingStrategy
-            && !data.process?.running
-            && runtime.mode !== "LIVE"
-        );
-        const discardButton = byId("v3DiscardButton");
-        discardButton.disabled = !data.draftStrategy && !canDiscardPending;
-        discardButton.textContent = data.draftStrategy
-            ? "放弃草稿"
-            : canDiscardPending
-                ? "撤销待应用策略"
-                : "放弃草稿";
+        message.hidden = !message.textContent;
+        updateActions();
     }
 
     function renderStats(statistics) {
@@ -596,12 +602,34 @@
     }
 
     async function loadAll() {
+        if (state.saving) return false;
+        const sequence = ++state.loadSequence;
         let config;
         try {
             config = await requestJson("/api/config");
-            if (!state.dirty) fillPolicy(config.strategyV3Draft || config.strategyV3Pending || config.strategyV3);
+            if (sequence !== state.loadSequence) return false;
+            const rows = config.strategyV3State || {};
+            const versions = {
+                active: rows.active?.version_id || null,
+                draft: rows.draft?.version_id || null,
+                pending: rows.pending?.version_id || null,
+            };
+            const firstLoad = !state.versions;
+            if (!state.dirty) {
+                state.versions = versions;
+                fillPolicy(config.strategyV3Draft || config.strategyV3Pending || config.strategyV3);
+            }
+            byId("v3StrategyForm").inert = !versions.active;
+            renderVersions(versions);
+            if (firstLoad) byId("v3FormMessage").textContent = versions.draft ? "旧草稿已载入，点保存策略可提交。" : "";
+            if (state.pendingSaveVersion && versions.active === state.pendingSaveVersion) {
+                state.pendingSaveVersion = null;
+                if (!state.dirty) byId("v3FormMessage").textContent = "已保存并生效。";
+            }
         } catch (error) {
-            byId("v3FormMessage").textContent = `配置载入失败：${error.message}`;
+            if (sequence === state.loadSequence && !state.versions) {
+                byId("v3FormMessage").textContent = `配置载入失败：${error.message}`;
+            }
             return false;
         }
 
@@ -609,6 +637,7 @@
             requestJson("/api/runtime/v3"),
             requestJson("/api/status"),
         ]);
+        if (sequence !== state.loadSequence) return false;
         const runtime = runtimeResult.status === "fulfilled" ? runtimeResult.value : {};
         const status = statusResult.status === "fulfilled" ? statusResult.value : {};
         renderRuntime(runtime, status);
@@ -617,73 +646,70 @@
             .filter((result) => result.status === "rejected")
             .map((result) => result.reason?.message || "未知错误");
         if (failures.length) {
-            byId("v3FormMessage").textContent = `配置已载入；部分运行数据失败：${failures.join("；")}`;
+            const message = byId("v3RuntimeMessage");
+            message.textContent = `部分运行数据读取失败：${failures.join("；")}`;
+            message.hidden = false;
         }
         return true;
     }
 
     async function preview() {
+        const sequence = ++state.previewSequence;
+        const revision = state.editRevision;
+        const message = byId("v3PreviewMessage");
         try {
             validateForm();
-            byId("v3FormMessage").textContent = "正在读取公共市场并生成计划…";
-            const data = await postJson("/api/strategy/v3/preview", { strategyV3: collectPolicy() });
+            message.textContent = "正在计算预览…";
+            const data = await postJson("/api/strategy/v3/preview", { strategyV3: collectPolicy(), issueToken: false });
+            if (sequence !== state.previewSequence) return;
+            if (revision !== state.editRevision) {
+                message.textContent = "参数已修改，可重新预览。";
+                return;
+            }
             renderPreview(data);
-            state.previewPolicy = JSON.stringify(collectPolicy());
-            byId("v3FormMessage").textContent = (data.warnings || []).join("；") || "预览完成";
+            message.textContent = (data.warnings || []).join("；");
         } catch (error) {
-            byId("v3FormMessage").textContent = error.message;
+            if (sequence === state.previewSequence) message.textContent = error.message;
         }
     }
 
-    async function saveDraft(event) {
+    async function saveStrategy(event) {
         event.preventDefault();
+        if (state.saving || !state.versions) return;
+        const message = byId("v3FormMessage");
         try {
             validateForm();
-            const strategyV3 = collectPolicy();
-            byId("v3FormMessage").textContent = "正在生成影响预览…";
-            const impact = await postJson("/api/strategy/v3/preview", { strategyV3 });
-            renderPreview(impact);
-            state.previewPolicy = JSON.stringify(strategyV3);
-            const result = await postJson("/api/strategy/v3/draft", {
-                strategyV3,
-                previewToken: impact.previewToken,
-            });
-            state.dirty = false;
-            state.draftVersionId = result.draftVersionId || null;
-            state.applyToken = result.applyToken || null;
-            byId("v3FormMessage").textContent = result.status === "DRAFT" ? "草稿已保存；预览后点击应用策略" : "策略已保存并生效";
-            await loadAll();
+            if (["short", "medium", "long"].some((pool) => numberValue(`${pool}_floor_apr`) <= 0)) {
+                throw new Error("请填写短期、中期和长期的最低净年化，三个值都必须大于 0%。");
+            }
         } catch (error) {
-            byId("v3FormMessage").textContent = error.message;
+            message.textContent = error.message;
+            return;
         }
-    }
-
-    async function applyDraft() {
+        const revision = state.editRevision;
+        state.saving = true;
+        state.loadSequence++;
+        state.previewSequence++;
+        byId("v3PreviewMessage").textContent = "";
+        message.textContent = "正在保存策略…";
+        updateActions();
         try {
-            if (!state.preview || state.previewPolicy !== JSON.stringify(collectPolicy())) {
-                throw new Error("配置已变化，请先重新计算影响预览");
-            }
-            const plan = state.preview.plan || {};
-            const accepted = window.confirm(
-                `确认应用当前 V3 策略？\n` +
-                `预计新计划 ${(plan.plan || []).length} 笔，金额 ${Number(plan.planned_amount || 0).toFixed(2)} USD。\n` +
-                `将先撤销 ${(state.preview.incompatibleOffers || []).filter((row) => row.managed).length} 笔不兼容机器人挂单。\n` +
-                `${(state.preview.nonChangeableCredits || []).length} 笔已成交贷款无法改变。`
-            );
-            if (!accepted) return;
-            if (!state.draftVersionId || !state.applyToken) {
-                throw new Error("应用确认已失效，请重新计算并保存草稿");
-            }
-            const result = await postJson("/api/strategy/v3/apply", {
-                draftVersionId: state.draftVersionId,
-                applyToken: state.applyToken,
+            const result = await postJson("/api/strategy/v3/save", {
+                strategyV3: collectPolicy(), expectedVersions: state.versions,
             });
-            state.applyToken = null;
-            state.draftVersionId = null;
-            byId("v3FormMessage").textContent = result.status === "PENDING" ? "策略已进入待应用状态，机器人将按撤挂节奏完成切换" : "策略已生效";
-            await loadAll();
+            state.versions = result.strategyVersions;
+            state.running = result.workerRunning;
+            state.pendingSaveVersion = result.status === "PENDING" ? result.versionId : null;
+            renderVersions(state.versions);
+            if (revision === state.editRevision) fillPolicy(result.policy);
+            message.textContent = result.mirrorWarning || (state.dirty ? "前一版已保存。表单里还有新修改。"
+                : result.status === "PENDING" ? "已保存，等待安全切换。"
+                    : state.running ? "已保存并生效。" : "已保存，可运行实盘预检。");
         } catch (error) {
-            byId("v3FormMessage").textContent = error.message;
+            message.textContent = error.message;
+        } finally {
+            state.saving = false;
+            updateActions();
         }
     }
 
@@ -698,17 +724,20 @@
     }
 
     async function discardDraft() {
+        if (state.saving) return;
+        if (state.dirty) {
+            state.dirty = false;
+            if (await loadAll()) byId("v3FormMessage").textContent = "已载入保存的策略。";
+            return;
+        }
         try {
             const result = await postJson("/api/strategy/v3/discard", {});
-            state.preview = null;
-            state.previewPolicy = null;
-            state.applyToken = null;
-            state.draftVersionId = null;
+            state.pendingSaveVersion = null;
             const discarded = result.discarded || [];
             byId("v3FormMessage").textContent = discarded.includes("PENDING")
-                ? "待应用策略已撤销，恢复 ACTIVE 策略"
+                ? "待切换策略已撤销，已载入生效策略。"
                 : discarded.includes("DRAFT")
-                    ? "草稿已放弃，恢复 ACTIVE 策略"
+                    ? "草稿已放弃，已载入生效策略。"
                     : "没有可放弃的策略";
             await loadAll();
         } catch (error) {
@@ -716,17 +745,23 @@
         }
     }
 
+    function markEdited() {
+        state.dirty = true;
+        state.editRevision++;
+        updateDerived();
+    }
+
     renderShell();
-    byId("v3StrategyForm").addEventListener("input", () => { state.dirty = true; updateDerived(); });
-    byId("v3StrategyForm").addEventListener("change", () => { state.dirty = true; updateDerived(); });
-    byId("v3StrategyForm").addEventListener("submit", saveDraft);
+    updateActions();
+    byId("v3StrategyForm").addEventListener("input", markEdited);
+    byId("v3StrategyForm").addEventListener("change", markEdited);
+    byId("v3StrategyForm").addEventListener("submit", saveStrategy);
     byId("v3PreviewButton").addEventListener("click", preview);
-    byId("v3ApplyButton").addEventListener("click", applyDraft);
     byId("v3DiscardButton").addEventListener("click", discardDraft);
     byId("v3PauseButton").addEventListener("click", () => setMode("PAUSED"));
     byId("v3ReplayButton").addEventListener("click", () => setMode("REPLAY"));
     byId("v3LiveButton").addEventListener("click", () => byId("preflightButton")?.click());
     byId("v3StatsRefresh").addEventListener("click", refreshStatistics);
-    loadAll().then((loaded) => { if (loaded) preview(); });
+    loadAll();
     window.setInterval(loadAll, 15000);
 })();

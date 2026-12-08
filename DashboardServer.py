@@ -37,6 +37,7 @@ class DashboardApplication:
     store_for_config: Callable[..., tuple]
     stats_payload: Callable[[Any], dict]
     strategy_preview: Callable[..., dict]
+    save_strategy: Callable[..., dict]
     save_strategy_draft: Callable[..., dict]
     apply_strategy_draft: Callable[..., dict]
     discard_strategy_draft: Callable[..., dict]
@@ -222,7 +223,12 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 return
             if path == "/api/strategy/v3/preview":
                 payload = self._read_json_body()
-                result = app.strategy_preview(self.config_path, payload, app_context=self.app_context)
+                result = app.strategy_preview(self.config_path, payload, app_context=self.app_context,
+                                              issue_token=payload.get("issueToken", True) is not False)
+                self._send_json({"ok": True, **result})
+                return
+            if path == "/api/strategy/v3/save":
+                result = app.save_strategy(self.config_path, self._read_json_body(), app_context=self.app_context)
                 self._send_json({"ok": True, **result})
                 return
             if path == "/api/strategy/v3/draft":
@@ -237,7 +243,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 return
             if path == "/api/strategy/v3/discard":
                 self._read_json_body()
-                result = app.discard_strategy_draft(self.config_path)
+                result = app.discard_strategy_draft(self.config_path, app_context=self.app_context)
                 self._send_json({"ok": True, **result})
                 return
             if path == "/api/runtime/v3/mode":

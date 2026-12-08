@@ -13,6 +13,7 @@ from bitfinex import (
     currency_to_symbol,
 )
 from DomainTypes import WriteOutcome, WriteResult
+from ManualProtection import parameter_digest, protection_blocks_adjustment
 from MarketDataStream import BitfinexMarketDataHub
 from MarketHistory import MarketHistoryService
 from V36Validation import validation_status
@@ -34,6 +35,7 @@ from ExchangeModels import (
 )
 from StrategyV3 import (
     D,
+    BorrowDepth,
     DUST_REINVEST_MINIMUM,
     EXACT_TERM_EXPLORATION_CURVE,
     EXACT_TERM_EXPLORATION_CURVES,
@@ -46,6 +48,7 @@ from StrategyV3 import (
     build_strategy_plan_v3,
     ceil_rate_tick,
     competitive_rate_for_period,
+    depth_reprice_target,
     evenly_distributed_amounts,
     gross_daily_floor,
     json_decimal,
@@ -53,6 +56,7 @@ from StrategyV3 import (
     pool_for_period,
     policy_v3_with_overrides,
     rate_below_floor,
+    rate_below_pool_floor,
     replay_strategy_v3,
     validate_policy_v3,
 )
@@ -372,6 +376,12 @@ class LendingRuntimeV3:
             window_snapshot=window if enabled else None,
         )
         signals["quickPricingEnabled"] = bool(enabled and signals.get("completeWindowUsable"))
+        observed = snapshot.get("bookObservedAtMs")
+        signals["borrowDepthFresh"] = bool(
+            policy.uses_borrow_depth and self._validation_status["approved"] and snapshot.get("book")
+            and observed is not None and 0 <= now - observed < 60_000 and not snapshot.get("safeRequired")
+        )
+        signals["borrowDepthObservedAtMs"] = observed
         reason = None
         if not requested:
             reason = "V35_CONFIGURED"
@@ -792,6 +802,7 @@ class LendingRuntimeV3:
             credits=credits,
             loans=loans,
             synced_at_ms=now,
+            **({"book_observed_at_ms": book_observed_at_ms} if isinstance(self.hub, BitfinexMarketDataHub) else {}),
         )
         self._last_rest_sync_ms = now
         ambiguous = self.store.intents(states={"AMBIGUOUS"})
@@ -1279,7 +1290,7 @@ class LendingRuntimeV3:
             below_repost_minimum = D(offer.get("amount") or 0) < USD_ORDER_CHUNK
             if below_repost_minimum and floor_gap >= self.policy.minimum_rate_change:
                 floor_state = "BELOW_REPOST_MINIMUM"
-            elif pending_action == "AGE_STAGE" and stage >= len(stages):
+            elif pending_action in {"AGE_STAGE", "BORROW_DEPTH"} and stage >= len(stages):
                 floor_state = "REPRICE_PENDING"
             elif floor_gap < self.policy.minimum_rate_change:
                 floor_state = "SATISFIED_WITHIN_TOLERANCE"
@@ -1476,6 +1487,9 @@ class LendingRuntimeV3:
                 break
             if short_pending and row["pool"] != "short":
                 break
+            observed = (row.get("borrowDepthQuote") or {}).get("observedAtMs")
+            if observed is not None and not 0 <= int(self.clock() * 1000) - observed < 60_000:
+                continue
             base_slice_key = f"{strategy_version}:{plan_hash}:{row['pool']}:{row['layer']}:{row['slice_index']}"
             submit_row = dict(row)
             if submit_row["amount"] > remaining:
@@ -1601,7 +1615,7 @@ class LendingRuntimeV3:
                 (
                     row["chain_key"]
                     for row in pending_rows
-                    if str(
+                    if row.get("pending_action") != "BORROW_DEPTH" and str(
                         row.get("source_display_type")
                         or row.get("source_offer_type")
                         or "LIMIT"
@@ -1625,6 +1639,14 @@ class LendingRuntimeV3:
             if attempts >= attempt_budget:
                 break
             amount = D(pending["source_amount"])
+            if pending.get("pending_action") == "BORROW_DEPTH":
+                if pending.get("source_status") != "CLOSED":
+                    continue
+                if amount < USD_ORDER_CHUNK:
+                    self.store.close_depth_reprice(pending["chain_key"], now)
+                    continue
+                if amount > cap_available - (D(wallet_available) - remaining):
+                    continue
             absorbed_remainder = D("0")
             if pending["chain_key"] == absorption_chain:
                 absorbed_remainder = replacement_surplus
@@ -1761,6 +1783,7 @@ class LendingRuntimeV3:
         now = int(now_ms if now_ms is not None else self.clock() * 1000)
         signals = snapshot.get("market", {})
         frr = D(signals.get("frr_daily_rate") or 0)
+        depth = BorrowDepth.from_signals(signals) if self.policy.enable_depth_repricing else BorrowDepth()
         canceled = []
         offers = self.store.offers(active_only=True)
 
@@ -1866,6 +1889,15 @@ class LendingRuntimeV3:
                         stage_count=len(stages),
                     )
             desired_rate = ceil_rate_tick(max(floor_rate, min(old_rate, desired_rate)))
+            depth_rate = None
+            visible_limit = not hidden and display_type == offer["offer_type"] == "LIMIT"
+            observed = signals.get("borrowDepthObservedAtMs")
+            current = now if now_ms is not None else int(self.clock() * 1000)
+            fresh_depth = depth.levels and (observed is None or 0 <= current - observed < 60_000)
+            if fresh_depth and layer == "quick" and visible_limit:
+                depth_rate = depth_reprice_target(depth, offer["period"], offer["amount"], old_rate, floor_rate)
+                if depth_rate is not None:
+                    desired_rate = depth_rate
             can_reduce_offset = True
             if is_frr:
                 offset = ceil_rate_tick(max(D("0"), desired_rate - frr))
@@ -1875,7 +1907,7 @@ class LendingRuntimeV3:
                 not can_reduce_offset
                 or display_type == "FRR"
                 or old_rate <= desired_rate
-                or old_rate - desired_rate < self.policy.minimum_rate_change
+                or (depth_rate is None and old_rate - desired_rate < self.policy.minimum_rate_change)
             ):
                 if current_stage < len(stages):
                     self.store.complete_reprice_stage(
@@ -1910,8 +1942,8 @@ class LendingRuntimeV3:
                     )
                 continue
             stage = next_stage
-            reason = f"age_stage_{stage}"
-            final_floor_priority = stage >= len(stages)
+            reason = f"borrow_depth_stage_{stage}" if depth_rate is not None else f"age_stage_{stage}"
+            final_floor_priority = depth_rate is None and stage >= len(stages)
             if (
                 not final_floor_priority
                 and self.store.reprice_count_since(now - 3_600_000) >= self.policy.max_reprices_per_hour
@@ -1947,7 +1979,7 @@ class LendingRuntimeV3:
                 continue
             self.store.mark_reprice_pending(
                 chain["chain_key"],
-                "AGE_STAGE",
+                "BORROW_DEPTH" if depth_rate is not None else "AGE_STAGE",
                 desired_rate,
                 stage=stage,
                 now_ms=now,
@@ -1972,6 +2004,8 @@ class LendingRuntimeV3:
                 floor_rate=floor_rate,
             )
             canceled.append(offer_id)
+            if fresh_depth and visible_limit:
+                depth.take(offer["period"], desired_rate, offer["amount"])
             self._pending_cancel_requested.add(offer_id)
             self.store.record_ownership_event("CANCEL_CONFIRMED", offer_id=offer_id, details={"reason": reason})
             self._log(
@@ -1980,9 +2014,9 @@ class LendingRuntimeV3:
             )
         return canceled
 
-    def _manual_cancel_allowed(self, offer, now_ms, allow_retake=False, safety=False):
-        from ManualProtection import parameter_digest
-
+    def _manual_cancel_allowed(
+        self, offer, now_ms, allow_retake=False, *, allow_below_floor=False, frr_daily_rate=None,
+    ):
         offer_id = int(offer.get("id") or offer.get("offer_id"))
         latest = offer
         read = getattr(type(self.client), "active_funding_offers", None)
@@ -2000,11 +2034,17 @@ class LendingRuntimeV3:
         protection = self.store.observe_manual_offer(latest, now_ms)
         if parameter_digest(latest) != parameter_digest(offer):
             return False  # Rebuild safety/allocation decisions against the new parameters.
-        if safety:
+        if not protection or not protection["needsTakeover"]:
             return True
-        if protection and (protection["protected"] or (protection["needsTakeover"] and not allow_retake)):
-            return False
-        return True
+        if not protection["protected"]:
+            return allow_retake
+        # Only a breach of the currently active floor can end protection early.
+        return allow_below_floor and rate_below_pool_floor(
+            funding_offer_effective_rate(latest, frr_daily_rate),
+            self.policy,
+            pool_for_period(latest["period"]),
+            hidden=bool(int(latest.get("flags") or 0) & HIDDEN_OFFER_FLAG),
+        )
 
     def _cancel_external_takeovers(self, now_ms, strategy_version, plan_hash=None):
         """Cancel only explicitly adopted external offers before global replanning."""
@@ -2365,13 +2405,14 @@ class LendingRuntimeV3:
         self._pending_cancel_requested.add(offer_id)
         return {"blocking": True, "state": "CANCELLING", "canceled": [offer_id], "submitted": []}
 
-    def _pending_adjustments(self, signals, account, pending_policy, pending_result, now_ms):
+    def _pending_adjustments(self, signals, account, pending_policy, pending_result, now_ms, *, defer_protected=False):
         """Return hard incompatibilities that must disappear before activation.
 
         These checks intentionally do not use the ordinary reprice age/cooldown.
         A PENDING policy is a safety boundary, not a market-timing suggestion.
         """
         adjustments = []
+        protections = self.store.manual_protections(now_ms) if defer_protected else {}
         confirmed_external = {int(row["offer_id"]) for row in self.store.external_takeovers(states={"CONFIRMED"})}
         managed_offers = [
             row for row in self.store.offers(active_only=True)
@@ -2384,9 +2425,7 @@ class LendingRuntimeV3:
         for offer in managed_offers:
             pool = offer.get("pool") or pool_for_period(offer["period"])
             display_type = offer.get("display_type") or self._offer_display_type(offer)
-            is_hidden = bool(int(offer.get("flags") or 0) & 64)
-            fee = pending_policy.hidden_fee_rate if is_hidden else pending_policy.normal_fee_rate
-            floor_apr = pending_policy.floor_apr(pool) if pool in POOLS else None
+            is_hidden = bool(int(offer.get("flags") or 0) & HIDDEN_OFFER_FLAG)
             effective = funding_offer_effective_rate(offer, signals.get("frr_daily_rate"))
             offer["effective_rate"] = effective
             reasons = []
@@ -2396,10 +2435,9 @@ class LendingRuntimeV3:
                 reasons.append("hidden_disabled")
             if pool not in POOLS or int(offer["period"]) not in pending_policy.periods(pool):
                 reasons.append("period_not_allowed")
-            if (floor_apr is not None and effective is not None
-                    and rate_below_floor(effective, gross_daily_floor(floor_apr, fee))):
+            if rate_below_pool_floor(effective, pending_policy, pool, hidden=is_hidden):
                 reasons.append("below_new_floor")
-            if reasons:
+            if reasons and not protection_blocks_adjustment(protections.get(offer["offer_id"]), reasons):
                 adjustments.append((offer, None, "+".join(reasons)))
 
         if cap_excess > 0:
@@ -2409,6 +2447,8 @@ class LendingRuntimeV3:
                     break
                 if int(offer["offer_id"]) in already:
                     cap_excess -= D(offer["amount"])
+                    continue
+                if protection_blocks_adjustment(protections.get(offer["offer_id"])):
                     continue
                 adjustments.append((offer, None, "funding_cap_exceeded"))
                 cap_excess -= D(offer["amount"])
@@ -2421,13 +2461,21 @@ class LendingRuntimeV3:
         reason_prefix="policy",
         strategy_version=None,
         plan_hash=None,
+        *,
+        frr_daily_rate=None,
     ):
         canceled = []
         for offer, target, reason in adjustments[:10]:
             offer_id = int(offer["offer_id"])
             if offer_id in self._pending_cancel_requested:
                 continue
-            if not self._manual_cancel_allowed(offer, now_ms, safety=True):
+            if not self._manual_cancel_allowed(
+                offer,
+                now_ms,
+                allow_retake=True,
+                allow_below_floor="below_new_floor" in reason.split("+"),
+                frr_daily_rate=frr_daily_rate,
+            ):
                 continue
             if not offer["managed"]:
                 adopted = self.store.adopt_external_offers(
@@ -2480,7 +2528,7 @@ class LendingRuntimeV3:
             policy_v3_with_overrides(StrategyPolicyV3(), pending["policy"]),
             require_live_floors=True,
         )
-        if pending_policy.quick_pricing_mode == EXECUTABLE_QUICK_MODE:
+        if pending_policy.requires_validation:
             gate = validation_status(self.store, pending_policy)
             if not gate["approved"]:
                 return {"pending": True, "blockedReason": "V36_VALIDATION_REQUIRED", "validation": gate}
@@ -2496,7 +2544,7 @@ class LendingRuntimeV3:
                 reason="incompatible offers confirmed absent",
             )
             self.policy = pending_policy
-            if pending_policy.quick_pricing_mode == EXECUTABLE_QUICK_MODE:
+            if pending_policy.requires_validation:
                 self.store.record_v36_activation({"strategyVersion": pending["version_id"]}, now_ms)
             self._apply_policy_runtime_settings()
             if self.on_policy_activated is not None:
@@ -2512,6 +2560,7 @@ class LendingRuntimeV3:
             "pending_strategy",
             strategy_version=pending["version_id"],
             plan_hash=pending_result.get("plan_hash"),
+            frr_daily_rate=pending_signals.get("frr_daily_rate"),
         )
         return {
             "pending": True,
@@ -2673,13 +2722,16 @@ class LendingRuntimeV3:
                     canceled = dust.get("canceled", [])
                     result["dustConsolidation"] = dust
                 if not canceled and not dust.get("blocking"):
-                    hard_adjustments = self._pending_adjustments(signals, account, self.policy, result, now)
+                    hard_adjustments = self._pending_adjustments(
+                        signals, account, self.policy, result, now, defer_protected=True,
+                    )
                     canceled = self._cancel_hard_adjustments(
                         hard_adjustments,
                         now,
                         "active_policy",
                         strategy_version=version,
                         plan_hash=result.get("plan_hash"),
+                        frr_daily_rate=signals.get("frr_daily_rate"),
                     )
                     if not hard_adjustments:
                         canceled = self._cancel_reprice_candidates(
@@ -2700,7 +2752,7 @@ class LendingRuntimeV3:
                         )
                         result["submitted"] = replacement_submitted
                         # Wait for a fresh snapshot if replacements used or reserved any of this wallet.
-                        if not result.get("short_first") or (
+                        if not (result.get("short_first") or signals.get("borrowDepthFresh")) or (
                             new_cash_available == account["wallet"] and self.store.runtime()["mode"] == "LIVE"
                         ):
                             result["submitted"] += self._submit_plan(result, new_cash_available, version)

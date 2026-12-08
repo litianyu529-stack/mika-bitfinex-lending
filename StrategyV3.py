@@ -20,6 +20,7 @@ EXACT_TERM_EXPLORATION_CURVE = "EXACT_TERM_EXPLORATION_V4"
 QUICK_EXECUTION_CURVE = "QUICK_EXECUTION_PREMIUM_V1"
 LEGACY_QUICK_MODE = "EXPLORATION_V4"
 EXECUTABLE_QUICK_MODE = "EXECUTABLE_PREMIUM_V1"
+BORROW_DEPTH_POLICY_FIELDS = ("enable_depth_pricing", "enable_small_balance_allocation", "enable_depth_repricing")
 EXACT_TERM_EXPLORATION_CURVES = {
     "EXACT_TERM_EXPLORATION_V2",
     "EXACT_TERM_EXPLORATION_V3",
@@ -219,6 +220,17 @@ class StrategyPolicyV3:
     ws_fallback_seconds: int = 300
     rest_stale_seconds: int = 60
     market_retention_days: int = 90
+    enable_depth_pricing: bool = False
+    enable_small_balance_allocation: bool = False
+    enable_depth_repricing: bool = False
+
+    @property
+    def uses_borrow_depth(self):
+        return any(getattr(self, name) for name in BORROW_DEPTH_POLICY_FIELDS)
+
+    @property
+    def requires_validation(self):
+        return self.uses_borrow_depth or self.quick_pricing_mode == EXECUTABLE_QUICK_MODE
 
     def floor_apr(self, pool):
         return getattr(self, f"{pool}_floor_apr")
@@ -293,6 +305,7 @@ V3_FIELD_CONVERTERS = {
     "ws_fallback_seconds": int,
     "rest_stale_seconds": int,
     "market_retention_days": int,
+    **dict.fromkeys(BORROW_DEPTH_POLICY_FIELDS, _bool),
 }
 
 
@@ -415,6 +428,16 @@ def gross_daily_floor(net_apr, fee_rate):
     if fee_rate < 0 or fee_rate >= 1:
         raise ValueError("fee rate must be in [0, 1)")
     return net_apr / D("365") / (D("1") - fee_rate)
+
+
+def rate_below_pool_floor(rate, policy, pool, *, hidden=False):
+    if rate is None or not D(rate).is_finite() or pool not in POOLS:
+        return False
+    floor_apr = policy.floor_apr(pool)
+    if floor_apr is None:
+        return False
+    fee = policy.hidden_fee_rate if hidden else policy.normal_fee_rate
+    return rate_below_floor(rate, gross_daily_floor(floor_apr, fee))
 
 
 def net_apr_from_daily(gross_daily_rate, fee_rate):
@@ -1129,6 +1152,18 @@ def allocate_slices_v3(
     remainder_excluded_pools = ()
     if short_first:
         remainder_excluded_pools = POOLS
+        # The short allocation is already funded. Wallet dust may fill the
+        # selected secondary pool's deficit through an existing managed offer.
+        if (
+            DUST_REINVEST_MINIMUM <= available < USD_ORDER_CHUNK
+            and offer_exposure["short"] > 0
+            and demand_selected_pool is not None
+            and not insufficient
+            and not secondary_floor_only
+            and pool_allocation[demand_selected_pool]["additionalQualified"]
+            and pool_additions[demand_selected_pool] >= available
+        ):
+            remainder_excluded_pools = tuple(pool for pool in POOLS if pool != demand_selected_pool)
     elif long_allocation["lowDemandConfirmed"] or not long_allocation["additionalQualified"]:
         remainder_excluded_pools = ("long",)
     diagnostics = {
@@ -1556,6 +1591,83 @@ def executable_quick_quote(item, signals, floor_rate, policy, fee_rate=None):
     }
 
 
+class BorrowDepth:
+    """Available borrower amounts in one observed book, by exact term and rate."""
+
+    def __init__(self, levels=()):
+        self.levels = {}
+        for period, rate, amount in levels:
+            rate, amount = D(rate), D(amount)
+            if rate.is_finite() and amount.is_finite() and rate > 0 and amount > 0:
+                term = self.levels.setdefault(int(period), {})
+                term[rate] = term.get(rate, D("0")) + amount
+
+    @classmethod
+    def from_signals(cls, signals):
+        if not signals.get("borrowDepthFresh"):
+            return cls()
+        if "availableBorrowLevels" in signals:
+            return cls(signals["availableBorrowLevels"])
+        selection = signals.get("periodSelection") or signals.get("period_selection") or {}
+        return cls((row["period"], level["rate"], level["amount"])
+                   for pool in selection.get("byPool", {}).values()
+                   for row in pool.get("scores", []) for level in row.get("borrowLevels", []))
+
+    def quote(self, period, amount, floor):
+        """Highest tick covering the whole amount while meeting the net floor."""
+        remaining = D(amount)
+        if remaining < USD_ORDER_CHUNK:
+            return None
+        floor = ceil_rate_tick(floor)
+        for rate, size in sorted(self.levels.get(int(period), {}).items(), reverse=True):
+            rounded = rate.quantize(RATE_TICK, rounding=ROUND_DOWN)
+            if rounded < floor:
+                break
+            remaining -= size
+            if remaining <= 0:
+                return rounded
+        return None
+
+    def take(self, period, rate, amount):
+        """Debit matched or reserved size so another order cannot reuse it."""
+        levels = self.levels.get(int(period), {})
+        remaining = D(amount)
+        for level in sorted(levels, reverse=True):
+            if level < rate or remaining <= 0:
+                break
+            occupied = min(remaining, levels[level])
+            levels[level] -= occupied
+            remaining -= occupied
+        return D(amount) - remaining
+
+
+def depth_reprice_target(book, period, amount, old_rate, floor):
+    quote = book.quote(period, amount, floor)
+    if quote is None or quote >= D(old_rate):
+        return None
+    current_depth = sum(size for rate, size in book.levels.get(int(period), {}).items() if rate >= D(old_rate))
+    return quote if current_depth < D(amount) else None
+
+
+def _small_balance_depth_slices(available, policy, depth):
+    """Keep the minimum size when ranking an isolated wallet return by executable APR."""
+    eligible = [(pool, period, gross_daily_floor(policy.floor_apr(pool), policy.normal_fee_rate))
+                for pool, share in policy.pool_shares().items()
+                if share > 0 and policy.floor_apr(pool) is not None and policy.floor_apr(pool) > 0
+                for period in policy.periods(pool)]
+    slices = []
+    for amount in evenly_distributed_amounts(available, int(available // USD_ORDER_CHUNK)):
+        quotes = [(rate, -period, pool) for pool, period, floor in eligible
+                  if (rate := depth.quote(period, amount, floor)) is not None]
+        if quotes:
+            rate, neg_period, pool = max(quotes)
+            period = -neg_period
+            depth.take(period, rate, amount)
+            slices.append({"slice_index": len(slices), "pool": pool, "layer": "quick", "amount": amount,
+                           "period": period, "quote_at_floor": False, "borrow_depth_rate": rate})
+    return slices
+
+
 def _candidate_target_rate(item, signals, floor_rate, policy=None):
     floor_rate = ceil_rate_tick(floor_rate)
     executable = executable_quick_quote(item, signals, floor_rate, policy)
@@ -1722,6 +1834,27 @@ def build_strategy_plan_v3(
         offer_exposure_by_layer=offer_exposure_by_layer,
         offer_exposure_by_period=offer_exposure_by_period,
     )
+    depth = BorrowDepth.from_signals(signals) if policy.uses_borrow_depth else BorrowDepth()
+    if (policy.enable_small_balance_allocation and policy.enable_limit and policy.quick_share > 0
+            and USD_ORDER_CHUNK <= available < 3 * USD_ORDER_CHUNK
+            and not any(allocation["current_offer_amounts"].values())):
+        small_slices = _small_balance_depth_slices(available, policy, depth)
+        if small_slices:
+            targets = {pool: sum((row["amount"] for row in small_slices if row["pool"] == pool), D("0"))
+                       for pool in POOLS}
+            for pool, amount in targets.items():
+                allocation["pool_allocation"][pool].update(targetAmount=amount, additionDeficit=amount,
+                                                           minimumApplied=amount == USD_ORDER_CHUNK)
+            allocation.update(
+                slices=small_slices, empty_reason=None, short_first=False, requires_short_confirmation=False,
+                allocation_model="SMALL_BALANCE_BORROW_DEPTH", pool_redistribution_basis="BORROW_DEPTH_NET_APR",
+                target_slice_count=len(small_slices),
+                target_slice_amount=sum(targets.values(), D("0")) / len(small_slices),
+                target_offer_amounts=targets, planned_pool_additions=targets, term_allocations={},
+                pool_cap_amounts=targets, desired_pool_amounts=targets,
+                deviation_amounts={pool: -amount for pool, amount in targets.items()},
+                ineligible_pools=tuple(pool for pool in POOLS if not targets[pool]),
+            )
     plan = []
     variable_used = max(D("0"), D(existing_exposure.get("variable", 0)))
     hidden_used = max(D("0"), D(existing_exposure.get("hidden", 0)))
@@ -1737,6 +1870,13 @@ def build_strategy_plan_v3(
         if floor_apr is None or floor_apr <= 0:
             continue
         visible_floor = gross_daily_floor(floor_apr, policy.normal_fee_rate)
+        depth_rate = item.get("borrow_depth_rate")
+        if depth_rate is not None:
+            plan.append(_apply_borrow_depth_quote({
+                **item, "offer_type": "LIMIT", "display_type": "LIMIT", "hidden": False, "flags": 0,
+                "gross_daily_floor": visible_floor,
+            }, depth_rate, signals, policy, floor_apr))
+            continue
         pricing = period_pricing_context(signals, item["pool"], item["period"], visible_floor)
         supported_ceiling = max(
             D(pricing.get("bestBorrowRate") or 0),
@@ -1849,6 +1989,8 @@ def build_strategy_plan_v3(
         pool_scores = allocation.get("eligible_pool_weights", {})
 
         def safe_capacity(row):
+            if row.get("borrowDepthQuote"):
+                return D("0")
             capacity = absorbable_remainder
             if row.get("fragmented_pool_fallback"):
                 capacity = min(capacity, max(
@@ -1893,6 +2035,19 @@ def build_strategy_plan_v3(
                 variable_used += absorbed_remainder
             if chosen_row["hidden"]:
                 hidden_used += absorbed_remainder
+
+    if depth.levels:
+        for index, row in enumerate(plan):
+            if row["offer_type"] != "LIMIT" or row["hidden"] or row.get("borrowDepthQuote"):
+                continue
+            floor = row["gross_daily_floor"]
+            if policy.enable_depth_pricing and row["layer"] == "quick" and not row["quote_at_floor"]:
+                rate = depth.quote(row["period"], row["amount"], floor)
+                if rate is not None:
+                    row = plan[index] = _apply_borrow_depth_quote(
+                        row, rate, signals, policy, policy.floor_apr(row["pool"]),
+                    )
+            depth.take(row["period"], row["effective_rate"], row["amount"])
 
     new_variable_amount = max(D("0"), variable_used - max(D("0"), D(existing_exposure.get("variable", 0))))
     new_hidden_amount = max(D("0"), hidden_used - max(D("0"), D(existing_exposure.get("hidden", 0))))
@@ -1944,6 +2099,16 @@ def build_strategy_plan_v3(
         }
     )
     return response
+
+
+def _apply_borrow_depth_quote(row, rate, signals, policy, floor_apr):
+    row = {**row, "submitted_rate": rate, "effective_rate": rate, "target_rate": rate,
+           "fixed_landing_rate": rate, "pricing_curve_version": EXACT_TERM_EXPLORATION_CURVE,
+           "borrowDepthQuote": {"rate": rate, "coveredAmount": row["amount"],
+                                "observedAtMs": signals.get("borrowDepthObservedAtMs")},
+           "quickQuote": None, "quickFallbackReason": None}
+    score, components, net_apr = _score_candidate(row, row, signals, policy, floor_apr)
+    return {**row, "score": score, "score_components": components, "net_apr": net_apr}
 
 
 def json_decimal(value):

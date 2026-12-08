@@ -28,12 +28,16 @@ from EventReplay import (
 from ExchangeModels import parse_funding_stats, parse_funding_trades
 from FileUtils import atomic_write_text
 from StrategyV3 import (
+    BORROW_DEPTH_POLICY_FIELDS,
+    EXECUTABLE_QUICK_MODE,
+    LEGACY_QUICK_MODE,
     SCORE_MODEL_VERSION,
     V3_RESEARCH_SCORE_WEIGHTS,
     build_market_signals_v3,
     json_decimal,
     validate_policy_v3,
 )
+from V36Validation import YIELD_ENGINE_VERSION, canonical_policy_fingerprint
 from bitfinex import BitfinexApiError, BitfinexTransientError
 
 
@@ -303,6 +307,28 @@ def _event_evidence(result):
                        "returns": len(result.get("returns", []))}}
 
 
+def _yield_occupancy(results, windows):
+    summary = {}
+    bands = ((7, "under7Days"), (30, "7To30Days"), (90, "30To90Days"), (float("inf"), "90DaysOrMore"))
+    for name, (start, end) in windows.items():
+        repayment = {}
+        for label in ("A", "C"):
+            amounts = dict.fromkeys((label for _, label in bands), D(0))
+            for row in results[label].get("returns", []):
+                timestamp = row["returned_at_ms"]
+                if row["period"] == 120 and start <= timestamp < end:
+                    age = timestamp - row["fill_mts"]
+                    band = next(key for days, key in bands if age < days * DAY_MS)
+                    amounts[band] += D(row["amount"])
+            repayment[label] = amounts
+        summary[name] = {
+            "longPrincipalDaysDelta": D(results["C"]["segments"][name].get("longPrincipalTime", 0))
+            - D(results["A"]["segments"][name].get("longPrincipalTime", 0)),
+            "120DayPrincipalReturnedByActualDurationUSD": repayment,
+        }
+    return summary
+
+
 class ReplaySignalCache:
     """Disk-backed, immutable feature reuse across A/B/C and execution scenarios.
 
@@ -320,33 +346,41 @@ class ReplaySignalCache:
         self.connection.execute("PRAGMA synchronous=OFF")
         self.connection.execute("CREATE TABLE features(key TEXT PRIMARY KEY, payload BLOB NOT NULL)")
         self.hits = self.misses = 0
+        self._policy_keys = {}
+        self._complete = {}
+
+    def _policy_key(self, policy):
+        if policy not in self._policy_keys:
+            order_controls = {
+                "quick_pricing_mode", "quick_start_premium_apr_points", "short_share", "medium_share", "long_share",
+                *BORROW_DEPTH_POLICY_FIELDS,
+            }
+            parameters = {key: value for key, value in vars(policy).items() if key not in order_controls}
+            self._policy_keys[policy] = hashlib.sha256(json.dumps(
+                json_decimal(parameters), sort_keys=True, separators=(",", ":"),
+            ).encode()).hexdigest()
+        return self._policy_keys[policy]
+
+    def covers(self, policy, mode, start, end, control_seconds, fresh_book_seconds):
+        key = (self._policy_key(policy), mode, start, control_seconds, fresh_book_seconds)
+        return self._complete.get(key, 0) >= end
+
+    def mark_complete(self, policy, mode, start, end, control_seconds, fresh_book_seconds):
+        key = (self._policy_key(policy), mode, start, control_seconds, fresh_book_seconds)
+        self._complete[key] = max(self._complete.get(key, 0), end)
 
     def get_signal(self, now, book, history, stats, policy, mode, *, snapshot_factory):
-        parameters = dict(vars(policy))
-        # These two parameters affect offer pricing, not market statistics.
-        parameters.pop("quick_pricing_mode", None)
-        parameters.pop("quick_start_premium_apr_points", None)
-        fingerprint = hashlib.sha256(json.dumps(json_decimal(parameters), sort_keys=True,
-                                                separators=(",", ":")).encode()).hexdigest()
-        key = f"{mode}:{now}:{fingerprint}"
+        key = f"{mode}:{now}:{self._policy_key(policy)}"
         existing = self.connection.execute("SELECT payload FROM features WHERE key=?", (key,)).fetchone()
         if existing is not None:
             self.hits += 1
-            cached = pickle.loads(zlib.decompress(existing[0]))
-            if cached["kind"] == "SNAPSHOT":
-                snapshot = cached["value"]
-                snapshot["policyFingerprint"] = hashlib.sha256(json.dumps(
-                    json_decimal(vars(policy)), sort_keys=True, separators=(",", ":")
-                ).encode()).hexdigest()
-                return build_market_signals_v3(book, [], stats, policy, now, window_snapshot=snapshot)
-            return cached["value"]
+            return pickle.loads(zlib.decompress(existing[0]))
         self.misses += 1
         snapshot = snapshot_factory()
         usable = snapshot is not None and snapshot.get("usable")
         signals = build_market_signals_v3(book, [] if usable else history[-20_000:], stats, policy, now,
                                           window_snapshot=snapshot if usable else None)
-        cached = {"kind": "SNAPSHOT" if usable else "SIGNALS", "value": snapshot if usable else signals}
-        payload = zlib.compress(pickle.dumps(cached, protocol=pickle.HIGHEST_PROTOCOL), level=1)
+        payload = zlib.compress(pickle.dumps(signals, protocol=pickle.HIGHEST_PROTOCOL), level=1)
         self.connection.execute("INSERT INTO features VALUES(?,?)", (key, payload))
         if self.misses % 1000 == 0:
             self.connection.commit()
@@ -374,7 +408,8 @@ class ReplaySignalCache:
 
 
 def evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
-                        *, scenarios=None, replay_runner=None, signal_provider=None, progress=None):
+                        *, scenarios=None, replay_runner=None, signal_provider=None, progress=None,
+                        optimize_yield=False):
     """Own only the internally created cache, including during interruption."""
     feature_cache = None
     try:
@@ -385,7 +420,7 @@ def evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
         return _evaluate_strategies(
             store, active_policy, principal, days, now_ms, scenarios=scenarios,
             replay_runner=replay_runner, signal_provider=provider, progress=progress,
-            feature_cache=feature_cache,
+            feature_cache=feature_cache, optimize_yield=optimize_yield,
         )
     finally:
         if feature_cache is not None:
@@ -394,11 +429,11 @@ def evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
 
 def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                          *, scenarios=None, replay_runner=None, signal_provider=None,
-                         progress=None, feature_cache=None):
-    """Fixed A/B/C comparison on twelve explicit execution/repayment scenarios.
+                         progress=None, feature_cache=None, optimize_yield=False):
+    """Compare a frozen candidate on twelve execution and repayment scenarios.
 
-    There is no search or validation/test tuning. Every run carries its own
-    orders, loans and daily interest through the full 60/15/15 timeline.
+    Yield screening only uses training data. Every holdout run carries orders,
+    loans and daily interest through the full 60/15/15 timeline.
     """
     if int(days) < REQUIRED_RESEARCH_DAYS:
         raise ValueError("strategy evaluation requires at least 90 days")
@@ -439,26 +474,45 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
         calibration_reader(*windows["train"]) if calibration_reader else [], *windows["train"])
     if not hasattr(active_policy, "quick_pricing_mode"):
         raise ValueError("V3.6 policy quick_pricing_mode support is required")
-    old = _safe_variant(active_policy, quick_pricing_mode="EXPLORATION_V4")
-    upgraded = _safe_variant(active_policy, quick_pricing_mode="EXECUTABLE_PREMIUM_V1",
-                             quick_start_premium_apr_points=D("0.10"))
-    variants = {"A": (old, "legacy_20k"), "B": (old, "full_7d"), "C": (upgraded, "full_7d")}
+    old = _safe_variant(active_policy, quick_pricing_mode=LEGACY_QUICK_MODE,
+                        **dict.fromkeys(BORROW_DEPTH_POLICY_FIELDS, False))
+    premium = _safe_variant(old, quick_pricing_mode=EXECUTABLE_QUICK_MODE,
+                            quick_start_premium_apr_points=D("0.10"))
     runner = replay_runner or run_event_replay
-    shared_provider = signal_provider
+
+    def run(policy, cfg, selected_end=end, splits=windows, on_progress=None):
+        return runner(policy, _read_iter(store, "market_trades", warmup_start, selected_end),
+                      _read_iter(store, "funding_stats", warmup_start, selected_end), principal,
+                      book_snapshots=_read_iter(store, "book_snapshots", warmup_start, selected_end),
+                      start_ms=start, now_ms=selected_end, segments=splits, assumptions=cfg,
+                      repayment_calibration=calibration, market_coverage=full_coverage,
+                      signal_provider=signal_provider, progress=on_progress)
+
+    screening = None
+    variants = {"A": (old, "legacy_20k"), "B": (old, "full_7d"), "C": (premium, "full_7d")}
+    if optimize_yield:
+        a_mode = "full_7d" if active_policy.quick_pricing_mode == EXECUTABLE_QUICK_MODE else "legacy_20k"
+        latest = (active_policy, a_mode)
+        screening, candidate = _screen_yield_variants(latest, premium, run, windows["train"], progress)
+        variants.update(A=latest, C=candidate)
+    upgraded = variants["C"][0]
     scenario_list = scenarios or _research_scenarios()
     results = {}
-    all_pass = True
+    all_pass = screening is None or screening["positiveGain"]
     reasons = []
+    if not all_pass:
+        reasons.append("No trial improved training principal-time net return against the current strategy.")
     if not all(bool(item["meetsMinimum"]) for item in coverage.values()):
         all_pass = False
         reasons.append("At least one split has fewer than seven fresh-book days or seven observed natural days.")
     for index, cfg in enumerate(scenario_list):
         if not isinstance(cfg, ReplayAssumptions):
             cfg = ReplayAssumptions(**cfg)
+        cfg = replace(cfg, match_observed_bids=optimize_yield)
         scenario = _scenario_name(cfg)
         scenario_results = {}
         for label, (policy, signal_mode) in variants.items():
-            if legacy_equivalent and replay_runner is None and label != "A":
+            if not optimize_yield and legacy_equivalent and replay_runner is None and label != "A":
                 result = copy.deepcopy(scenario_results["A"])
                 result["assumptions"] = {**result["assumptions"], "signal_mode": signal_mode}
                 result["dataQuality"]["behaviorReuse"] = "unverified_full_window_forces_legacy"
@@ -469,15 +523,9 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                 progress({"scenario": scenario, "variant": label, "scenarioIndex": index + 1,
                           "scenarioCount": len(scenario_list), "phase": "started"})
             effective = replace(cfg, signal_mode=signal_mode)
-            result = runner(policy, _read_iter(store, "market_trades", warmup_start, end),
-                            _read_iter(store, "funding_stats", warmup_start, end), principal,
-                            book_snapshots=_read_iter(store, "book_snapshots", warmup_start, end),
-                            start_ms=start, now_ms=end, segments=windows,
-                            assumptions=effective, repayment_calibration=calibration,
-                            market_coverage=full_coverage,
-                            signal_provider=shared_provider,
-                            progress=(lambda item, s=scenario, v=label: progress({"scenario": s, "variant": v, **item}))
-                            if progress else None)
+            result = run(policy, effective, on_progress=(
+                lambda item, s=scenario, v=label: progress({"scenario": s, "variant": v, **item})
+            ) if progress else None)
             scenario_results[label] = result
         comparisons = {}
         scenario_pass = True
@@ -500,6 +548,7 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
         data_ok = all(result.get("dataQuality", {}).get("historicalBook", False) and
                       result.get("dataQuality", {}).get("repaymentCalibrationUsable", False)
                       and result.get("dataQuality", {}).get("tradeCoverageComplete", False)
+                      and (not optimize_yield or result.get("dataQuality", {}).get("matchedObservedBids") is True)
                       for result in scenario_results.values())
         scenario_pass = scenario_pass and data_ok
         all_pass = all_pass and scenario_pass
@@ -516,6 +565,8 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                                                      else {"eventEvidence": _event_evidence(value)})}
                                           for name, value in scenario_results.items() for label in (name,)},
                              "comparisons": comparisons, "dataUsable": data_ok, "passed": scenario_pass}
+        if optimize_yield:
+            results[scenario]["longFunding"] = _yield_occupancy(scenario_results, windows)
     expected_scenarios = {_scenario_name(cfg) for cfg in _research_scenarios()}
     if set(results) != expected_scenarios:
         all_pass = False
@@ -523,10 +574,15 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
     if not all(row["passed"] for row in results.values()):
         reasons.append("Candidate did not satisfy every baseline, holdout, uncertainty and calibration gate.")
     result = {
-        "schemaVersion": 2, "engineVersion": "event-v36-v1", "generatedAtMs": end,
+        "schemaVersion": 2, "engineVersion": YIELD_ENGINE_VERSION if optimize_yield else "event-v36-v1",
+        "generatedAtMs": end,
         "symbol": "fUSD", "principal": principal,
         "methodology": {"split": "continuous 60-day train / 15-day validation / 15-day test",
-                        "selectionUses": "fixed A/B/C; no validation or test tuning",
+            "selectionUses": ("screen on train, then freeze C before validation/test" if optimize_yield
+                              else "fixed A/B/C; no validation or test tuning"),
+            "marketableOrders": ("visible bids at confirmation, with finite size and without lender-side print reuse"
+                                 if optimize_yield else "historical prints"),
+            "startingAccount": "fully available principal; no historical credits or orders carried into day one",
                         "dailyState": "cash, offers, loans and interest carried across all boundaries",
                         "bootstrap": "paired circular moving blocks: 3 days, 2000 draws, seed 307",
                         "promotionGate": ("C strictly beats A/B on validation/test in all 12 scenarios; "
@@ -544,7 +600,8 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                  "repaymentCalibration": calibration, "requiredWarmupDays": 7,
                  "tradeCoverage": trade_coverage,
                  "warmupTradeCoverage": warmup_coverage,
-                 "behaviorReuse": "unverified_full_window_forces_legacy" if legacy_equivalent else None,
+                 "behaviorReuse": ("unverified_full_window_forces_legacy"
+                                   if legacy_equivalent and not optimize_yield else None),
                  "featureCache": {"hits": feature_cache.hits, "misses": feature_cache.misses,
                                   "accountStateShared": False} if feature_cache else None},
         "baselines": ["A", "B"],
@@ -563,13 +620,61 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                                            for name, row in results.items()]},
         "selection": {"candidate": "C", "candidateVersionId": _policy_id(upgraded),
                       "candidatePolicy": upgraded.__dict__,
-                      "candidatePolicyFingerprint": hashlib.sha256(json.dumps(
-                          json_decimal(vars(upgraded)), sort_keys=True, separators=(",", ":")
-                      ).encode("utf-8")).hexdigest(),
+                      "candidatePolicyFingerprint": canonical_policy_fingerprint(upgraded),
                       "eligibleForLiveCandidate": bool(all_pass), "requiresManualPromotion": True,
                       "reasons": reasons, "scenarioCount": len(results)},
     }
+    if screening is not None:
+        result["trainingScreen"] = screening
+        result["selection"]["baselinePolicyFingerprint"] = canonical_policy_fingerprint(active_policy)
     return json_decimal(result)
+
+
+def _screen_yield_variants(baseline, premium, run, train, progress):
+    """Select before either holdout is replayed. Only favorable single changes are combined."""
+    policy, signal_mode = baseline
+    trials = {name: (_safe_variant(policy, **{name: True}), signal_mode) for name in BORROW_DEPTH_POLICY_FIELDS}
+    shifts = {}
+    for points in (D("5"), D("10")):
+        if policy.short_share > points and policy.long_share > 0:
+            name = f"long_plus_{points}"
+            shifts[name] = {"short_share": policy.short_share - points, "long_share": policy.long_share + points}
+            trials[name] = (_safe_variant(policy, **shifts[name]), signal_mode)
+    trials["existing_premium"] = (premium, "full_7d")
+    results = {}
+    assumptions = ReplayAssumptions(match_observed_bids=True, collect_events=False)
+
+    def screen(name, variant):
+        candidate, mode = variant
+        if progress:
+            progress({"phase": "training_started", "variant": name})
+        replay = run(candidate, replace(assumptions, signal_mode=mode), train[1], {"train": train}, (
+            lambda item: progress({**item, "phase": "training_replay", "variant": name})
+        ) if progress else None)
+        results[name] = replay["segments"]["train"]
+        if progress:
+            progress({"phase": "training_complete", "variant": name, "metrics": results[name]})
+
+    def rank(name):
+        row = results[name]
+        return D(row["returnOnPrincipalTime"]), -int(row["cancelConfirmed"])
+
+    screen("current", baseline)
+    for name, variant in trials.items():
+        screen(name, variant)
+    changes = {name: True for name in BORROW_DEPTH_POLICY_FIELDS if rank(name)[0] > rank("current")[0]}
+    if shifts:
+        shifted = max(shifts, key=rank)
+        if rank(shifted)[0] > rank("current")[0]:
+            changes.update(shifts[shifted])
+    if changes:
+        trials["combined"] = (_safe_variant(policy, **changes), signal_mode)
+        screen("combined", trials["combined"])
+    winner = max(trials, key=rank)
+    return {"selected": winner, "window": {"startMs": train[0], "endMs": train[1]},
+            "candidatePolicyFingerprint": canonical_policy_fingerprint(trials[winner][0]),
+            "positiveGain": rank(winner)[0] > rank("current")[0],
+            "assumptions": asdict(assumptions), "metrics": results}, trials[winner]
 
 
 def write_research_report(path, report):

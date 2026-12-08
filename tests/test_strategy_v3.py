@@ -4139,6 +4139,71 @@ def test_dust_reinvestment_prioritizes_short_then_medium_then_long(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "medium_demand, long_demand, expected_to_merge",
+    [("0.15", "0.09", True), ("0.09", "0.15", False), ("0", "0", False)],
+)
+def test_small_budget_merges_dust_only_into_qualified_secondary_pool(
+    tmp_path, medium_demand, long_demand, expected_to_merge,
+):
+    now = 1_900_000_000_000
+    store = LendingStateStore(tmp_path / "state.sqlite3", clock=lambda: now / 1000)
+    short = _managed_short_offer(store, 7124, "248.27445516", 2, now, rate="0.0002249")
+    medium = _managed_short_offer(store, 7125, "175.38783798", 30, now, rate="0.000265")
+    wallet = D("3.03268832")
+    policy = limit_policy(normal_fee_rate=D("0.147"), short_floor_apr=D("0.07"), medium_floor_apr=D("0.0825"))
+    market = small_budget_market(medium_demand, long_demand)
+    account = {
+        "wallet": wallet, "total": D("10000"), "exposure": {},
+        "managedOfferExposure": {"short": short["amount"], "medium": medium["amount"]},
+        "reconciliationStatus": "MATCHED",
+    }
+
+    class Client:
+        api_key = ""
+        api_secret = ""
+
+        def __init__(self):
+            self.canceled = []
+            self.submitted = []
+
+        def cancel_funding_offer(self, offer_id):
+            self.canceled.append(offer_id)
+            return [0, "SUCCESS"]
+
+        def submit_funding_offer(self, symbol, amount, rate, period, offer_type, flags=0):
+            self.submitted.append((symbol, D(amount), D(rate), period, offer_type, flags))
+            return [0, "on-req", None, None, [7126]]
+
+    client = Client()
+    runtime = LendingRuntimeV3(client, policy, store, hub=object(), clock=lambda: now / 1000)
+    plan = runtime._build_plan(account, policy, market, "v3.3")
+    assert plan["short_first"]
+    assert not plan["plan"]
+    result = runtime._dust_consolidation(
+        account, market, now, "v3.3",
+        cap_limited_available=plan["cap_limited_available"],
+        remainder_excluded_pools=plan["remainder_excluded_pools"],
+    )
+    if not expected_to_merge:
+        assert result["state"] == "NO_CANDIDATE"
+        assert client.canceled == []
+        return
+    assert result["state"] == "CANCELLING"
+    assert client.canceled == [medium["id"]]
+
+    store.reconcile_offers([short], now + 30_000)
+    restored = {**account, "wallet": medium["amount"] + wallet, "managedOfferExposure": {"short": short["amount"]}}
+    plan = runtime._build_plan(restored, policy, market, "v3.3")
+    for elapsed in (30_000, 60_000):
+        runtime._dust_consolidation(
+            restored, market, now + elapsed, "v3.3",
+            cap_limited_available=plan["cap_limited_available"],
+            remainder_excluded_pools=plan["remainder_excluded_pools"],
+        )
+    assert client.submitted == [("fUSD", D("178.42052630"), D("0.000265"), 30, "LIMIT", 0)]
+
+
+@pytest.mark.parametrize(
     ("offer_type", "display_type", "rate", "flags"),
     [
         ("FRRDELTAFIX", "FRR_DELTA_FIXED", "0", 0),

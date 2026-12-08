@@ -15,6 +15,7 @@ import random
 import time
 
 from StrategyV3 import (
+    BorrowDepth,
     EXACT_TERM_EXPLORATION_CURVE,
     EXACT_TERM_EXPLORATION_CURVES,
     POOLS,
@@ -23,6 +24,7 @@ from StrategyV3 import (
     build_strategy_plan_v3,
     ceil_rate_tick,
     competitive_rate_for_period,
+    depth_reprice_target,
     gross_daily_floor,
     json_decimal,
     pool_for_period,
@@ -75,6 +77,7 @@ class ReplayAssumptions:
     collect_events: bool = True
     require_full_window: bool = True
     interest_settlement_hour_utc: int = 0
+    match_observed_bids: bool = False
 
     def __post_init__(self):
         if self.queue_multiplier not in (0, 1, 2):
@@ -93,6 +96,10 @@ def _assumptions(value):
     if isinstance(value, ReplayAssumptions):
         return value
     return ReplayAssumptions(**(value or {}))
+
+
+def _borrow_levels(depth):
+    return [(period, rate, amount) for period, levels in depth.levels.items() for rate, amount in levels.items()]
 
 
 def snapshot_visible_at(row):
@@ -240,6 +247,9 @@ def run_event_replay(
     repayments = _Peek(repayment_events or (), lambda row: int(row["mts"]))
     confirmations = _Peek(confirmation_events or (), lambda row: int(row["mts"]))
     has_books = books.row is not None
+    feature_range = (policy, cfg.signal_mode, start, end, cfg.control_seconds, cfg.fresh_book_seconds)
+    cache_covers = getattr(signal_provider, "covers", None)
+    features_cached = bool(cache_covers and cache_covers(*feature_range))
     # Full-window histograms retain their own exact events. The raw deque only
     # serves legacy pricing unless a caller explicitly provides a raw-history
     # function, so normal research does not duplicate a seven-day event tree.
@@ -248,17 +258,18 @@ def run_event_replay(
     rolling = None
     legacy_rolling = None
     detailed_periods = {period for pool in POOLS for period in policy.periods(pool)}
-    if signal_provider is None or getattr(signal_provider, "needs_snapshot", False):
+    if not features_cached and (signal_provider is None or getattr(signal_provider, "needs_snapshot", False)):
         from MarketHistory import RollingMarketWindows
         legacy_rolling = RollingMarketWindows(max_trades=20_000, cleaning_mode="legacy_global",
                                               detailed_periods=detailed_periods)
-    if cfg.signal_mode == "full_7d" and (market_coverage or {}).get("coveredIntervals") and (
+    if not features_cached and cfg.signal_mode == "full_7d" and (market_coverage or {}).get("coveredIntervals") and (
         signal_provider is None or getattr(signal_provider, "needs_snapshot", False)
     ):
         from MarketHistory import RollingMarketWindows
         rolling = RollingMarketWindows(detailed_periods=detailed_periods)
     latest_book = []
     latest_book_time = None
+    visible_bids, available_bids = BorrowDepth(), BorrowDepth()
     latest_stat = None
     first_trade_mts = None
     unknown_side = 0
@@ -338,6 +349,22 @@ def run_event_replay(
     def curve(order):
         return str(order.get("pricing_curve_version") or EXACT_TERM_EXPLORATION_CURVE)
 
+    def observe_book(row):
+        nonlocal latest_book, latest_book_time, visible_bids, available_bids
+        latest_book, latest_book_time = row.get("book", []), snapshot_visible_at(row)
+        if not cfg.match_observed_bids:
+            return
+        observed = BorrowDepth((entry["period"], entry["rate"], -D(entry["amount"])) for entry in latest_book)
+        remaining = BorrowDepth()
+        for period, levels in observed.levels.items():
+            before, unused = visible_bids.levels.get(period, {}), available_bids.levels.get(period, {})
+            # A new timestamp alone does not replenish size already used in this simulation.
+            remaining.levels[period] = {
+                rate: min(amount, max(D(0), amount - before.get(rate, D(0))) + unused.get(rate, D(0)))
+                for rate, amount in levels.items()
+            }
+        visible_bids, available_bids = observed, remaining
+
     def initialize_queue(order):
         period, rate = queue_key(order)
         first = not any(other["order_id"] != order["order_id"] and int(other["period"]) == period
@@ -400,7 +427,7 @@ def run_event_replay(
             order["state"] = "ACTIVE"
             order["chain_started_at_ms"] = int(row.get("chain_started_at_ms", row.get("created_at_ms", start)))
 
-    def add_fill(order, amount, mts, trade_id):
+    def add_fill(order, amount, mts, trade_id, *, observed_bid=False):
         nonlocal reserved, rate_income, active_amount, long_amount, serial
         amount = min(amount, order["remaining"])
         if amount <= 0:
@@ -434,6 +461,8 @@ def run_event_replay(
         if credit["pool"] == "long":
             long_amount += amount
         fill = {**credit, "trade_id": trade_id, "wait_ms": max(0, mts - order["chain_started_at_ms"])}
+        if observed_bid:
+            fill["source"] = "OBSERVED_BID"
         fills.append(fill)
         emit("PARTIAL_FILL" if order["remaining"] > 0 else "FILL", mts, **fill)
         segment_event(mts, "fillCount")
@@ -444,6 +473,12 @@ def run_event_replay(
     def process_trade(row, mts):
         if not match_orders:
             return
+        if cfg.match_observed_bids:
+            # An offer-taking print may consume resting lending orders. The opposite side
+            # executes against the borrow book, which is modeled at submit confirmation.
+            signed = row.get("raw_signed_amount")
+            if signed is None or D(signed) >= 0:
+                return
         volume = abs(D(row["amount"]))
         period, rate = int(row.get("period", 2)), D(row["rate"])
         eligible = sorted((o for o in match_orders.values()
@@ -564,6 +599,12 @@ def run_event_replay(
                 match_orders[order["order_id"]] = order
                 initialize_queue(order)
                 emit("ORDER_CONFIRMED", mts, orderId=order["order_id"])
+                if (cfg.match_observed_bids and latest_book_time is not None
+                        and mts - latest_book_time < cfg.fresh_book_seconds * 1000
+                        and order.get("offer_type", "LIMIT") == "LIMIT" and not order.get("hidden")
+                        and not (int(order.get("flags", 0)) & 64)):
+                    matched = available_bids.take(order["period"], order["effective_rate"], order["remaining"])
+                    add_fill(order, matched, mts, None, observed_bid=True)
         elif action == "SUBMIT":
             if order["state"] not in {"SUBMITTING", "SUBMIT_UNKNOWN"}:
                 return
@@ -594,6 +635,8 @@ def run_event_replay(
             window_fallback_decisions += 1
 
         def snapshot_factory():
+            if features_cached:
+                raise AssertionError("a completed replay feature range is missing a decision")
             if complete:
                 snapshot = rolling.snapshot(policy, mts, coverage_complete=complete)
                 snapshot.update(usable=complete, state="READY" if complete else "WARMING")
@@ -618,6 +661,11 @@ def run_event_replay(
         if not fresh:
             return
         signals = strategy_state.apply(get_signals(mts), mts)
+        if policy.uses_borrow_depth:
+            signals = {**signals, "borrowDepthFresh": True}
+            if cfg.match_observed_bids:
+                signals["availableBorrowLevels"] = _borrow_levels(available_bids)
+        depth = BorrowDepth.from_signals(signals) if policy.enable_depth_repricing else BorrowDepth()
         if any(order.get("unknown_confirmation") for order in orders.values()):
             return
         while history.maxlen is None and history and int(history[0]["mts"]) < mts - WEEK_MS:
@@ -631,7 +679,8 @@ def run_event_replay(
             next_stage = min(stage + 1, len(stages))
             if mts >= order["chain_started_at_ms"] + int(stages[next_stage - 1]) * MINUTE_MS:
                 floor = ceil_rate_tick(gross_daily_floor(policy.floor_apr(order["pool"]), order["fee"]))
-                if stage < len(stages) or order["effective_rate"] - floor >= policy.minimum_rate_change:
+                if (stage < len(stages) or order["effective_rate"] - floor >= policy.minimum_rate_change
+                        or (depth.levels and order["effective_rate"] > floor)):
                     due.append(order)
         pending = [o for o in orders.values() if o["state"] == "REPLACE_READY"]
         if not due and cash < USD_ORDER_CHUNK:
@@ -663,14 +712,21 @@ def run_event_replay(
                 target = _age_stage_target(stage, order, benchmark, floor,
                                            fallback_anchor=order["effective_rate"], stage_count=len(stages))
             target = ceil_rate_tick(max(floor, min(order["effective_rate"], target)))
-            if order["effective_rate"] - target < policy.minimum_rate_change:
+            depth_rate = None
+            if (depth.levels and order["layer"] == "quick" and order.get("offer_type", "LIMIT") == "LIMIT"
+                    and not order.get("hidden") and not (int(order.get("flags", 0)) & 64)):
+                depth_rate = depth_reprice_target(depth, order["period"], order["remaining"],
+                                                  order["effective_rate"], floor)
+            if depth_rate is not None:
+                target = depth_rate
+            if depth_rate is None and order["effective_rate"] - target < policy.minimum_rate_change:
                 order["stage"] = stage
                 if not exploration and stage == 3:
                     order["market_anchor_rate"] = order["effective_rate"]
                 emit("REPRICE_STAGE_SKIPPED", mts, orderId=order["order_id"], stage=stage)
                 continue
             family = (order["pool"], order["layer"])
-            final = stage >= len(stages)
+            final = depth_rate is None and stage >= len(stages)
             if not final and (len(reprice_times) >= policy.max_reprices_per_hour or
                               mts - last_reprices.get(family, -10**18) < policy.reprice_cooldown_minutes * MINUTE_MS):
                 continue
@@ -682,8 +738,12 @@ def run_event_replay(
             reprice_times.append(mts)
             last_reprices[family] = mts
             segment_event(mts, "cancelRequested")
-            emit("CANCEL_REQUEST", mts, orderId=order["order_id"], targetRate=target, stage=stage)
+            if depth_rate is not None:
+                depth.take(order["period"], depth_rate, order["remaining"])
+            emit("CANCEL_REQUEST", mts, orderId=order["order_id"], targetRate=target, stage=stage,
+                 **({"reason": "BORROW_DEPTH"} if depth_rate is not None else {}))
             schedule(mts + cfg.delay_seconds * 1000, "CANCEL", order["order_id"])
+        replaced = False
         for source in pending:
             if source["remaining"] >= USD_ORDER_CHUNK and cash >= source["remaining"]:
                 replacement = submit({**source, "order_id": None, "amount": source["remaining"],
@@ -691,13 +751,14 @@ def run_event_replay(
                                           **source, "stage": source["replacement_stage"]})
                 if replacement:
                     source["state"] = "REPLACED"
+                    replaced = True
             elif source["remaining"] < USD_ORDER_CHUNK:
                 source["state"] = "CANCELED"
         # A canceled replacement's reserved cash is protected from global
         # replanning until its original term/layer can be restored.
         protected = sum((o["remaining"] for o in orders.values() if o["state"] == "REPLACE_READY"), D(0))
         available = max(D(0), cash - protected)
-        if available < USD_ORDER_CHUNK:
+        if available < USD_ORDER_CHUNK or (replaced and policy.uses_borrow_depth):
             return
         exposure = {pool: D(0) for pool in POOLS}
         layers = defaultdict(lambda: D(0))
@@ -725,6 +786,8 @@ def run_event_replay(
                 hidden_exposure += amount
             if order.get("offer_type") == "FRRDELTAVAR":
                 variable_exposure += amount
+        if depth.levels:
+            signals["availableBorrowLevels"] = _borrow_levels(depth)
         plan = planner(cash + reserved + active_amount, available, exposure, policy, signals, "event-replay",
                        existing_exposure={"total": reserved + active_amount, "hidden": hidden_exposure,
                                           "variable": variable_exposure}, exposure_by_layer=layers,
@@ -739,15 +802,14 @@ def run_event_replay(
         timestamp = int(row["mts"])
         if first_trade_mts is None:
             first_trade_mts = timestamp
-        if timestamp >= start - WEEK_MS:
+        if not features_cached and timestamp >= start - WEEK_MS:
             history.append(row)
             if rolling is not None:
                 rolling.add([row])
             if legacy_rolling is not None:
                 legacy_rolling.add([row])
     while books.timestamp <= start:
-        row = books.pop()
-        latest_book, latest_book_time = row.get("book", []), snapshot_visible_at(row)
+        observe_book(books.pop())
     while stat.timestamp <= start:
         latest_stat = stat.pop()
     while repayments.timestamp < start:
@@ -781,14 +843,14 @@ def run_event_replay(
             if row.get("side") is None and row.get("raw_signed_amount") is None:
                 unknown_side += 1
             process_trade(row, mts)
-            history.append(row)
+            if not features_cached:
+                history.append(row)
             if rolling is not None:
                 rolling.add([row])
             if legacy_rolling is not None:
                 legacy_rolling.add([row])
         while books.timestamp == mts:
-            row = books.pop()
-            latest_book, latest_book_time = row.get("book", []), mts
+            observe_book(books.pop())
         while stat.timestamp == mts:
             latest_stat = stat.pop()
         while repayments.timestamp == mts:
@@ -847,8 +909,12 @@ def run_event_replay(
                     tick = start + ((int(books.timestamp) - start + control_ms - 1) // control_ms) * control_ms
         while history.maxlen is None and history and int(history[0]["mts"]) < mts - WEEK_MS:
             history.popleft()
-        check_ledger()
+        if current == mts:
+            check_ledger()
 
+    mark_features_complete = getattr(signal_provider, "mark_complete", None)
+    if mark_features_complete:
+        mark_features_complete(*feature_range)
     summary = {}
     for name, item in metrics.items():
         total = item["principalTime"]
@@ -886,6 +952,7 @@ def run_event_replay(
                         "unavailableMetrics": (["No observed book: orders/reprices and price comparisons unavailable."]
                                                if not has_books else []),
                         "queueObservable": False, "queueIsSensitivityAssumption": True,
+                        "matchedObservedBids": cfg.match_observed_bids,
                         "calibrationMissingPeriods": sorted(calibration_missing),
                         "repaymentCalibrationUsable": cfg.repayment_mode == "contract" or not calibration_missing,
                         "dailyInterestSettlementIsAssumption": True,

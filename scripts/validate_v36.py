@@ -24,7 +24,7 @@ from StrategyResearch import (  # noqa: E402
     evaluate_strategies, write_research_report,
 )
 from StrategyV3 import StrategyPolicyV3, policy_v3_with_overrides  # noqa: E402
-from V36Validation import validation_status  # noqa: E402
+from V36Validation import canonical_policy_fingerprint, validation_status  # noqa: E402
 from bitfinex import Bitfinex, BitfinexApiError  # noqa: E402
 from lendingbot import LiveProcessLock, worker_build_id  # noqa: E402
 
@@ -100,7 +100,7 @@ def replay_identity(path, end, principal, active_version):
     }
 
 
-def replay_with_checkpoints(store, path, end, principal, progress):
+def replay_with_checkpoints(store, path, end, principal, progress, *, optimize_yield=False):
     # Keep the committed input and its WAL stable while hashing and replaying.
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)) as guard:
         guard.execute("BEGIN IMMEDIATE")
@@ -113,6 +113,8 @@ def replay_with_checkpoints(store, path, end, principal, progress):
             raise ValueError("The isolated copy must contain the actual baseline policy.")
         policy = policy_v3_with_overrides(StrategyPolicyV3(), active["policy"])
         identity = replay_identity(path, end, principal, active["version_id"])
+        if optimize_yield:
+            identity["evaluation"] = "yield"
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         directory = path.parent / "replay-checkpoints" / digest
         write_research_report(directory / "input.json", identity)
@@ -122,7 +124,9 @@ def replay_with_checkpoints(store, path, end, principal, progress):
         def replay(variant, trades, stats, amount, **kwargs):
             nonlocal reused
             assumptions = asdict(kwargs["assumptions"])
-            key = {"assumptions": assumptions, "quickPricingMode": variant.quick_pricing_mode}
+            key = {"assumptions": assumptions, "quickPricingMode": variant.quick_pricing_mode,
+                   "policyFingerprint": canonical_policy_fingerprint(variant),
+                   "startMs": kwargs["start_ms"], "endMs": kwargs["now_ms"], "segments": kwargs["segments"]}
             key_digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
             checkpoint = directory / f"{key_digest}.json"
             if checkpoint.exists():
@@ -137,7 +141,7 @@ def replay_with_checkpoints(store, path, end, principal, progress):
 
         try:
             report = evaluate_strategies(store, policy, principal, now_ms=end, progress=progress,
-                                         replay_runner=replay, signal_provider=cache)
+                                         replay_runner=replay, signal_provider=cache, optimize_yield=optimize_yield)
             report["data"]["featureCache"] = {
                 "hits": cache.hits, "misses": cache.misses, "accountStateShared": False,
             }
@@ -156,6 +160,7 @@ def main(argv=None):
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check-coverage", action="store_true", help="Print trade gaps and fresh-book coverage.")
     action.add_argument("--backfill", action="store_true", help="Fill trade gaps and verify funding stats.")
+    action.add_argument("--optimize-yield", action="store_true", help="Screen yield changes, then validate the winner.")
     args = parser.parse_args(argv)
     path = Path(args.database).resolve()
     if path.name != "isolated-v36.sqlite3" or not path.parent.name.startswith("validation-v36"):
@@ -166,7 +171,8 @@ def main(argv=None):
         parser.error("--principal must be a positive finite amount")
     if not 4.1 <= args.interval_seconds < float("inf"):
         parser.error("--interval-seconds must be at least 4.1")
-    output = Path(args.output).resolve() if args.output else path.parent / "strategy-validation-report.json"
+    report_name = "yield-validation-report.json" if args.optimize_yield else "strategy-validation-report.json"
+    output = Path(args.output).resolve() if args.output else path.parent / report_name
     window_path = path.parent / "research-window.json"
     lock_path = path.parent / "research.lock"
     if (output.suffix.lower() != ".json" or output == window_path
@@ -199,7 +205,7 @@ def main(argv=None):
             return 0 if result["complete"] and result["statsCoverage"]["complete"] else 1
 
         report, checkpoint_dir, reused, active_version = replay_with_checkpoints(
-            store, path, end, args.principal, progress)
+            store, path, end, args.principal, progress, optimize_yield=args.optimize_yield)
         report["executionAudit"] = {
             "database": str(path), "scope": "isolated copy; no exchange calls or live activation",
             "elapsedSeconds": round(time.monotonic() - started, 3),
