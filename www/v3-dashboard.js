@@ -509,7 +509,13 @@
         };
         byId("v3HistoryMode").textContent = history.inputMode === "COMPLETE_WINDOW"
             ? "完整七天／分期限" : `V3.5 · ${fallbackLabels[history.fallbackReason] || history.fallbackReason || "等待新状态"}`;
-        byId("v3Validation").textContent = status?.v36Validation?.approved ? "通过" : "未通过／保持原机制";
+        const trialState = status?.fullWindowTrial?.state;
+        const trialLabels = {
+            ARMED: "等待完整窗口和起始对账", RUNNING: "实盘试跑中",
+            REVIEW: "试跑已到期，原窗口运行中", APPROVED: "七天对照通过", REVERTED: "已恢复原窗口",
+        };
+        byId("v3Validation").textContent = trialLabels[trialState]
+            || (status?.v36Validation?.approved ? "通过" : "未通过／保持原机制");
         if (status?.last_update) byId("v3AccountSource").textContent = `实时账户 · ${status.last_update}`;
         if (market.regime) byId("v3Regime").textContent = market.regime;
         if (market.frr_daily_rate != null) byId("v3Frr").textContent = percentDaily(market.frr_daily_rate);

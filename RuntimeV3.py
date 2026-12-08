@@ -17,6 +17,9 @@ from ManualProtection import parameter_digest, protection_blocks_adjustment
 from MarketDataStream import BitfinexMarketDataHub
 from MarketHistory import MarketHistoryService
 from V36Validation import validation_status
+from FullWindowTrial import (
+    observation as trial_observation, public_trial, record_trial_observation, trial_requests_window, trial_status,
+)
 from Recovery import OFFER_RECOVERY_COOLDOWN_MS, classify_runtime_error, is_live_network_recovery
 from StateStore import InsufficientReservedBalance
 from ExchangeModels import (
@@ -314,6 +317,7 @@ class LendingRuntimeV3:
         clock=time.time,
         history_service=None,
         diagnostics=None,
+        trial_binding=None,
     ):
         self.client = client
         self.policy = validate_policy_v3(policy)
@@ -355,11 +359,17 @@ class LendingRuntimeV3:
         self._history_snapshots_requested = set()
         self._history_status = {"state": "UNAVAILABLE", "usable": False}
         self._validation_status = {"approved": False, "reasons": ["V3.5 mode"]}
+        self.trial_binding = trial_binding
+        self._full_window_trial = None
 
-    def _market_signals(self, snapshot, policy, now_ms=None):
+    def _market_signals(self, snapshot, policy, now_ms=None, *, trial_account=None):
         self._validation_status = validation_status(self.store, policy)
-        requested = policy.requests_full_history
-        enabled = requested and self._validation_status["approved"]
+        trial = trial_status(self.store) if self.trial_binding and trial_account is not None else None
+        decision_time = int(now_ms if now_ms is not None else self.clock() * 1000)
+        running = trial and self.store.runtime()["mode"] == "LIVE" and self.store.strategy("PENDING") is None
+        trial_enabled = running and trial_requests_window(trial, policy, self.trial_binding, decision_time)
+        requested = policy.requests_full_history or bool(trial_enabled)
+        enabled = (policy.requests_full_history and self._validation_status["approved"]) or bool(trial_enabled)
         window = None
         if self.history is not None:
             if enabled:
@@ -375,6 +385,27 @@ class LendingRuntimeV3:
             snapshot["book"], snapshot["trades"], self._stats, policy, now,
             window_snapshot=window if enabled else None,
         )
+        if trial is not None:
+            eligible_frame = trial_account["reconciliationStatus"] == "MATCHED" and not snapshot["safeRequired"]
+            if (eligible_frame and trial["binding"] == self.trial_binding
+                    and trial["state"] in {"ARMED", "RUNNING"}):
+                frame = trial_observation(trial_account, snapshot.get("offers", []),
+                                          _active_lending_rows(snapshot.get("credits"), snapshot.get("loans")),
+                                          signals.get("frr_daily_rate"),
+                                          snapshot.get("bookObservedAtMs") is not None
+                                          and 0 <= now - snapshot["bookObservedAtMs"] < 60_000)
+                ready = bool(trial_enabled and signals.get("completeWindowUsable")
+                             and trial_requests_window(trial, policy, self.trial_binding, now))
+                opening = None
+                if (ready and trial["state"] == "ARMED" and frame["fresh"] and D(frame["total"]) > 0
+                        and all(D(row["rate"]) > 0 for row in frame["creditsById"].values())):
+                    opening = self._trial_opening(snapshot, trial, now)
+                trial = record_trial_observation(self.store, trial, now, frame, window_ready=ready, opening=opening)
+            self._full_window_trial = public_trial(trial)
+            if trial_enabled and (not eligible_frame or trial["state"] not in {"RUNNING", "APPROVED"}
+                                  or not trial_requests_window(trial, policy, self.trial_binding, now)):
+                enabled = False
+                signals = build_market_signals_v3(snapshot["book"], snapshot["trades"], self._stats, policy, now)
         signals["quickPricingEnabled"] = bool(
             enabled and policy.quick_pricing_mode == EXECUTABLE_QUICK_MODE and signals.get("completeWindowUsable")
         )
@@ -403,6 +434,32 @@ class LendingRuntimeV3:
             ), fallbackReason=reason,
         )
         return signals
+
+    def _trial_opening(self, snapshot, trial, now):
+        if (self.store.recovery_status()["active"]
+                or self.store.intents({"PLANNED", "SUBMITTING", "AMBIGUOUS"})
+                or self.store.pending_reprices(trial["baselineVersion"])):
+            return None
+        managed_orders = []
+        for row in snapshot.get("offers", []):
+            if row.get("currency") != "USD" or not row.get("managed"):
+                continue
+            chain = self.store.reprice_chain_for_offer(row["id"]) or {}
+            if chain.get("pending_action") or row.get("offer_type") != "LIMIT":
+                return None
+            managed_orders.append({
+                "order_id": f'existing-{row["id"]}', "amount": row["amount"], "period": row["period"],
+                "pool": row.get("pool") or pool_for_period(row["period"]),
+                "layer": row.get("layer") or "balanced", "flags": row.get("flags", 0),
+                "effective_rate": funding_offer_effective_rate(row), "offer_type": "LIMIT",
+                "created_at_ms": row.get("mts_created") or now,
+                "chain_started_at_ms": chain.get("started_at_ms") or row.get("mts_created") or now,
+                "stage": chain.get("current_stage", 0), "pricing_curve_version": chain.get("pricing_curve_version"),
+                "origin_rate": chain.get("origin_rate") or row["rate"],
+                "fixed_landing_rate": chain.get("fixed_landing_rate"),
+                "market_anchor_rate": chain.get("market_anchor_rate"),
+            })
+        return {"managedOffers": managed_orders}
 
     def _log(self, message):
         if self.log is not None:
@@ -1433,6 +1490,7 @@ class LendingRuntimeV3:
             "applicationVersion": APP_VERSION,
             "marketHistory": json_decimal(self._history_status),
             "v36Validation": json_decimal(self._validation_status),
+            "fullWindowTrial": self._full_window_trial,
             "operationMode": runtime["mode"],
             "runtime": runtime,
             "recovery": recovery,
@@ -2675,7 +2733,8 @@ class LendingRuntimeV3:
             self.store.enter_protected_pause(reason)
         signals_policy = self.policy
         self._history_snapshots_requested.clear()
-        signals = self._market_signals(snapshot, signals_policy, None if now_ms is None else now)
+        trial_context = {"trial_account": account} if self.trial_binding else {}
+        signals = self._market_signals(snapshot, signals_policy, None if now_ms is None else now, **trial_context)
         self.store.record_market_bars(signals.get("windows"), now)
         self._record_variable_floor_violations(now)
         runtime = self.store.runtime()

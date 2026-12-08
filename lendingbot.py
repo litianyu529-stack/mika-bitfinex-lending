@@ -117,6 +117,7 @@ WORKER_BUILD_FILES = (
     "ManualProtection.py",
     "EventReplay.py",
     "V36Validation.py",
+    "FullWindowTrial.py",
     "AppContext.py",
     "Configuration.py",
     "DomainTypes.py",
@@ -268,6 +269,7 @@ def timestamp():
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Bitfinex Lending Bot")
     parser.add_argument("-cfg", "--config", default=DEFAULT_CONFIG, help="configuration file path")
+    parser.add_argument("--runtime-root", help=argparse.SUPPRESS)
     parser.add_argument("--dashboard", action="store_true", help="start only the local web dashboard")
     parser.add_argument("--live", action="store_true", help="submit and cancel real Bitfinex funding offers")
     parser.add_argument("--confirmed-preflight", action="store_true", help=argparse.SUPPRESS)
@@ -1684,6 +1686,8 @@ def start_controlled_bot(config_path, status_path, preflight_id, context=None, p
         command = [
             sys.executable,
             os.path.abspath(__file__),
+            "--runtime-root",
+            context.project_root,
             "--config",
             config_path,
             "--no-server",
@@ -1930,7 +1934,7 @@ def start_web_server(log, config_path, status_path, context=None, raise_errors=F
     state = context.process_state
     port = 8000
     host = "127.0.0.1"
-    directory = os.path.join(os.getcwd(), "www")
+    directory = os.path.join(os.path.dirname(os.path.abspath(__file__)), "www")
     state.supervisor_session = secrets.token_urlsafe(24)
     state.auto_restart_authorization = None
     state.supervisor_stop.clear()
@@ -2038,7 +2042,7 @@ def publish_safe_status(log, store, exc, diagnostics=None):
 
 
 def build_app_context(args, settings):
-    root = os.path.abspath(os.path.dirname(__file__))
+    root = os.path.abspath(getattr(args, "runtime_root", None) or os.path.dirname(__file__))
     context = AppContext.for_project(
         root,
         config_path=args.config,
@@ -2177,7 +2181,9 @@ def main(argv=None):
         args.migrate_legacy, args.backfill_market_data, args.evaluate_strategy,
         args.apply_validated_v36, args.apply_validated_yield, args.apply_validated_full_window,
     ))
-    project_root = os.path.abspath(os.path.dirname(__file__))
+    project_root = os.path.abspath(args.runtime_root or os.path.dirname(__file__))
+    if args.runtime_root:
+        os.chdir(project_root)
     args.config = AppContext.for_project(project_root, config_path=args.config).config_path
     if args.dashboard and args.live:
         print("Configuration error: --dashboard 不能与 --live 同时使用", file=sys.stderr)
@@ -2292,6 +2298,8 @@ def main(argv=None):
     # PAUSED starts still transition directly to LIVE after the confirmed preflight.
     if not state_store_v3.runtime().get("safe_reason") and not state_store_v3.recovery_status().get("active"):
         state_store_v3.set_mode("LIVE", "live_preflight_confirmed")
+    from FullWindowTrial import binding_for
+
     runtime_v3 = LendingRuntimeV3(
         client,
         active_policy,
@@ -2301,6 +2309,7 @@ def main(argv=None):
         on_policy_activated=lambda policy, _version: mirror_active_strategy_v3(args.config, policy),
         clock=context.now,
         diagnostics=diagnostics,
+        trial_binding=binding_for(state_store_v3.path, worker_build_id(), settings.api_key),
     )
 
     if settings.web_server:

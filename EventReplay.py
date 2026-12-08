@@ -219,7 +219,7 @@ def run_event_replay(
     segments=None, initial_orders=None, signal_provider=None, plan_builder=None,
     repayment_calibration=None, progress=None,
     market_coverage=None,
-    confirmation_events=None,
+    confirmation_events=None, initial_credits=None, external_reserved=0,
 ):
     """Replay one continuous account; split boundaries never reset cash/loans.
 
@@ -290,7 +290,10 @@ def run_event_replay(
     long_amount = D(0)
     total_loan_time = D(0)
     total_idle_time = D(0)
-    reserved = D(0)
+    reserved = D(str(external_reserved))
+    if reserved < 0 or reserved > cash:
+        raise ValueError("Invalid externally reserved replay principal")
+    cash -= reserved
     randomizer = random.Random(cfg.seed)
     last_reprices = {}
     reprice_times = deque()
@@ -383,10 +386,12 @@ def run_event_replay(
                 if key not in queues:
                     queues[key] = abs(D(row["amount"])) * cfg.queue_multiplier
 
-    def submit(row, mts, *, predecessor=None):
+    def submit(row, mts, *, predecessor=None, observed=False):
         nonlocal serial, cash, reserved
         amount = min(D(row["amount"]), cash)
-        if amount < USD_ORDER_CHUNK:
+        if observed and (amount <= 0 or amount != D(row["amount"])):
+            raise ValueError("Invalid observed starting offer principal")
+        if not observed and amount < USD_ORDER_CHUNK:
             return None
         serial += 1
         ident = str(row.get("order_id") or f"o{serial}")
@@ -396,7 +401,7 @@ def run_event_replay(
         fee = policy.hidden_fee_rate if row.get("hidden") or int(row.get("flags", 0)) & 64 else policy.normal_fee_rate
         floor = ceil_rate_tick(gross_daily_floor(policy.floor_apr(pool), fee))
         rate = D(row.get("effective_rate", row.get("rate", 0)))
-        if rate < floor:
+        if not observed and rate < floor:
             raise ValueError("replay order below configured floor")
         inherited = predecessor or {}
         order = {
@@ -415,17 +420,37 @@ def run_event_replay(
         order_log.append(order)
         cash -= amount
         reserved += amount
-        emit("ORDER_SUBMITTED", mts, orderId=ident, amount=amount, rate=rate, period=order["period"])
-        segment_event(mts, "submittedCount")
-        schedule(mts + cfg.delay_seconds * 1000, "ACCEPT", ident)
+        if not observed:
+            emit("ORDER_SUBMITTED", mts, orderId=ident, amount=amount, rate=rate, period=order["period"])
+            segment_event(mts, "submittedCount")
+            schedule(mts + cfg.delay_seconds * 1000, "ACCEPT", ident)
         return order
 
     for row in initial_orders or ():
         # Explicit initial orders are known active at start, unlike new submits.
-        order = submit(row, start)
-        if order:
-            order["state"] = "ACTIVE"
-            order["chain_started_at_ms"] = int(row.get("chain_started_at_ms", row.get("created_at_ms", start)))
+        order = submit(row, start, predecessor=row, observed=True)
+        order.update(state="ACTIVE", created_at_ms=int(row.get("created_at_ms", start)),
+                     chain_started_at_ms=int(row.get("chain_started_at_ms", row.get("created_at_ms", start))))
+        if row.get("market_anchor_rate") is not None:
+            order["market_anchor_rate"] = D(str(row["market_anchor_rate"]))
+        order["fixed_landing_rate"] = (D(str(order["fixed_landing_rate"]))
+                                       if order["fixed_landing_rate"] is not None else None)
+
+    for row in initial_credits or ():
+        amount = D(str(row["amount"]))
+        rate = D(str(row["effective_rate"]))
+        fee = policy.hidden_fee_rate if row.get("hidden") else policy.normal_fee_rate
+        ident = str(row["credit_id"])
+        if not 0 < amount <= cash or rate < 0 or ident in credits:
+            raise ValueError("Invalid observed starting credit")
+        credit = {**row, "credit_id": ident, "amount": amount, "original_amount": amount,
+                  "order_id": None, "effective_rate": rate, "fee": fee}
+        credits[ident] = credit
+        cash -= amount
+        rate_income += amount * rate * (1 - fee)
+        active_amount += amount
+        if credit["pool"] == "long":
+            long_amount += amount
 
     def add_fill(order, amount, mts, trade_id, *, observed_bid=False):
         nonlocal reserved, rate_income, active_amount, long_amount, serial
@@ -514,6 +539,14 @@ def run_event_replay(
         ident = str(payload.get("credit_id", ""))
         credit = credits.get(ident)
         if credit is None or credit["amount"] <= 0:
+            return
+        if "effective_rate" in payload:
+            new_rate = D(str(payload["effective_rate"]))
+            if new_rate < 0:
+                raise ValueError("Invalid observed starting-credit rate")
+            advance(mts)
+            rate_income += credit["amount"] * (new_rate - credit["effective_rate"]) * (1 - credit["fee"])
+            credit["effective_rate"] = new_rate
             return
         amount = min(credit["amount"], D(payload.get("amount", credit["amount"])))
         if amount <= 0:
