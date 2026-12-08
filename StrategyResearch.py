@@ -37,7 +37,7 @@ from StrategyV3 import (
     json_decimal,
     validate_policy_v3,
 )
-from V36Validation import YIELD_ENGINE_VERSION, canonical_policy_fingerprint
+from V36Validation import FULL_WINDOW_ENGINE_VERSION, YIELD_ENGINE_VERSION, canonical_policy_fingerprint
 from bitfinex import BitfinexApiError, BitfinexTransientError
 
 
@@ -353,7 +353,7 @@ class ReplaySignalCache:
         if policy not in self._policy_keys:
             order_controls = {
                 "quick_pricing_mode", "quick_start_premium_apr_points", "short_share", "medium_share", "long_share",
-                *BORROW_DEPTH_POLICY_FIELDS,
+                "enable_full_7d_with_legacy_pricing", *BORROW_DEPTH_POLICY_FIELDS,
             }
             parameters = {key: value for key, value in vars(policy).items() if key not in order_controls}
             self._policy_keys[policy] = hashlib.sha256(json.dumps(
@@ -409,7 +409,7 @@ class ReplaySignalCache:
 
 def evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                         *, scenarios=None, replay_runner=None, signal_provider=None, progress=None,
-                        optimize_yield=False):
+                        optimize_yield=False, full_window_only=False):
     """Own only the internally created cache, including during interruption."""
     feature_cache = None
     try:
@@ -420,7 +420,7 @@ def evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
         return _evaluate_strategies(
             store, active_policy, principal, days, now_ms, scenarios=scenarios,
             replay_runner=replay_runner, signal_provider=provider, progress=progress,
-            feature_cache=feature_cache, optimize_yield=optimize_yield,
+            feature_cache=feature_cache, optimize_yield=optimize_yield, full_window_only=full_window_only,
         )
     finally:
         if feature_cache is not None:
@@ -429,7 +429,7 @@ def evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
 
 def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                          *, scenarios=None, replay_runner=None, signal_provider=None,
-                         progress=None, feature_cache=None, optimize_yield=False):
+                         progress=None, feature_cache=None, optimize_yield=False, full_window_only=False):
     """Compare a frozen candidate on twelve execution and repayment scenarios.
 
     Yield screening only uses training data. Every holdout run carries orders,
@@ -441,6 +441,10 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
     if principal <= 0:
         raise ValueError("evaluation principal must be positive")
     validate_policy_v3(active_policy)
+    if optimize_yield and full_window_only:
+        raise ValueError("Choose yield screening or the fixed window-only comparison.")
+    if (full_window_only or optimize_yield) and active_policy.enable_full_7d_with_legacy_pricing:
+        raise ValueError("Use a saved baseline without the window-only setting enabled.")
     end = int(now_ms if now_ms is not None else time.time() * 1000)
     start = end - 90 * DAY_MS
     windows = {"train": (start, start + 60 * DAY_MS),
@@ -475,6 +479,7 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
     if not hasattr(active_policy, "quick_pricing_mode"):
         raise ValueError("V3.6 policy quick_pricing_mode support is required")
     old = _safe_variant(active_policy, quick_pricing_mode=LEGACY_QUICK_MODE,
+                        enable_full_7d_with_legacy_pricing=False,
                         **dict.fromkeys(BORROW_DEPTH_POLICY_FIELDS, False))
     premium = _safe_variant(old, quick_pricing_mode=EXECUTABLE_QUICK_MODE,
                             quick_start_premium_apr_points=D("0.10"))
@@ -489,12 +494,17 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                       signal_provider=signal_provider, progress=on_progress)
 
     screening = None
+    observed_bids = optimize_yield or full_window_only
     variants = {"A": (old, "legacy_20k"), "B": (old, "full_7d"), "C": (premium, "full_7d")}
     if optimize_yield:
         a_mode = "full_7d" if active_policy.quick_pricing_mode == EXECUTABLE_QUICK_MODE else "legacy_20k"
         latest = (active_policy, a_mode)
         screening, candidate = _screen_yield_variants(latest, premium, run, windows["train"], progress)
         variants.update(A=latest, C=candidate)
+    if full_window_only:
+        candidate = _safe_variant(active_policy, enable_full_7d_with_legacy_pricing=True)
+        variants = {"A": (active_policy, "legacy_20k"), "C": (candidate, "full_7d")}
+    baselines = ("A",) if full_window_only else ("A", "B")
     upgraded = variants["C"][0]
     scenario_list = scenarios or _research_scenarios()
     results = {}
@@ -502,17 +512,21 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
     reasons = []
     if not all_pass:
         reasons.append("No trial improved training principal-time net return against the current strategy.")
-    if not all(bool(item["meetsMinimum"]) for item in coverage.values()):
+    coverage_names = ("validation", "test") if full_window_only else coverage
+    if not all(coverage[name]["meetsMinimum"] for name in coverage_names):
         all_pass = False
-        reasons.append("At least one split has fewer than seven fresh-book days or seven observed natural days.")
+        reasons.append("A required split has fewer than seven fresh-book days or seven observed natural days.")
+    if full_window_only and not warmup_coverage["complete"]:
+        all_pass = False
+        reasons.append("The seven days preceding the comparison lack verified trade coverage.")
     for index, cfg in enumerate(scenario_list):
         if not isinstance(cfg, ReplayAssumptions):
             cfg = ReplayAssumptions(**cfg)
-        cfg = replace(cfg, match_observed_bids=optimize_yield)
+        cfg = replace(cfg, match_observed_bids=observed_bids)
         scenario = _scenario_name(cfg)
         scenario_results = {}
         for label, (policy, signal_mode) in variants.items():
-            if not optimize_yield and legacy_equivalent and replay_runner is None and label != "A":
+            if not observed_bids and legacy_equivalent and replay_runner is None and label != "A":
                 result = copy.deepcopy(scenario_results["A"])
                 result["assumptions"] = {**result["assumptions"], "signal_mode": signal_mode}
                 result["dataQuality"]["behaviorReuse"] = "unverified_full_window_forces_legacy"
@@ -529,7 +543,7 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
             scenario_results[label] = result
         comparisons = {}
         scenario_pass = True
-        for baseline in ("A", "B"):
+        for baseline in baselines:
             gains = {}
             for split in ("validation", "test"):
                 candidate_return = D(scenario_results["C"]["segments"][split]["returnOnPrincipalTime"])
@@ -541,15 +555,17 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
             confidence = paired_moving_block_interval([candidate_daily[date] for date in dates],
                                                       [baseline_daily[date] for date in dates])
             passed = all(value > 0 for value in gains.values()) and confidence["lower"] is not None \
-                and confidence["lower"] > 0
+                and confidence["lower"] > 0 and (not full_window_only or len(dates) == 15)
             scenario_pass = scenario_pass and passed
             comparisons[baseline] = {"validationGain": gains["validation"], "testGain": gains["test"],
                                      "pairedMovingBlock95": confidence, "passed": passed}
         data_ok = all(result.get("dataQuality", {}).get("historicalBook", False) and
                       result.get("dataQuality", {}).get("repaymentCalibrationUsable", False)
                       and result.get("dataQuality", {}).get("tradeCoverageComplete", False)
-                      and (not optimize_yield or result.get("dataQuality", {}).get("matchedObservedBids") is True)
+                      and (not observed_bids or result.get("dataQuality", {}).get("matchedObservedBids") is True)
                       for result in scenario_results.values())
+        if full_window_only:
+            data_ok = data_ok and scenario_results["C"]["dataQuality"].get("windowFallbackDecisions") == 0
         scenario_pass = scenario_pass and data_ok
         all_pass = all_pass and scenario_pass
         results[scenario] = {"assumptions": asdict(cfg),
@@ -565,7 +581,7 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                                                      else {"eventEvidence": _event_evidence(value)})}
                                           for name, value in scenario_results.items() for label in (name,)},
                              "comparisons": comparisons, "dataUsable": data_ok, "passed": scenario_pass}
-        if optimize_yield:
+        if observed_bids:
             results[scenario]["longFunding"] = _yield_occupancy(scenario_results, windows)
     expected_scenarios = {_scenario_name(cfg) for cfg in _research_scenarios()}
     if set(results) != expected_scenarios:
@@ -574,19 +590,22 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
     if not all(row["passed"] for row in results.values()):
         reasons.append("Candidate did not satisfy every baseline, holdout, uncertainty and calibration gate.")
     result = {
-        "schemaVersion": 2, "engineVersion": YIELD_ENGINE_VERSION if optimize_yield else "event-v36-v1",
+        "schemaVersion": 2,
+        "engineVersion": (FULL_WINDOW_ENGINE_VERSION if full_window_only else
+                          YIELD_ENGINE_VERSION if optimize_yield else "event-v36-v1"),
         "generatedAtMs": end,
         "symbol": "fUSD", "principal": principal,
         "methodology": {"split": "continuous 60-day train / 15-day validation / 15-day test",
             "selectionUses": ("screen on train, then freeze C before validation/test" if optimize_yield
+                              else "fixed window-only A/C" if full_window_only
                               else "fixed A/B/C; no validation or test tuning"),
             "marketableOrders": ("visible bids at confirmation, with finite size and without lender-side print reuse"
-                                 if optimize_yield else "historical prints"),
+                                 if observed_bids else "historical prints"),
             "startingAccount": "fully available principal; no historical credits or orders carried into day one",
                         "dailyState": "cash, offers, loans and interest carried across all boundaries",
                         "bootstrap": "paired circular moving blocks: 3 days, 2000 draws, seed 307",
-                        "promotionGate": ("C strictly beats A/B on validation/test in all 12 scenarios; "
-                                          "test 95% lower bound > 0"),
+                        "promotionGate": (f"C strictly beats {'/'.join(baselines)} on validation/test "
+                                          "in all 12 scenarios; test 95% lower bound > 0"),
                         "interestSettlement": "daily at configured UTC hour; timing is a declared assumption",
                         "queueModel": ("0/1/2 times visible better-or-equal lender depth; "
                                        "sensitivity, not observable FIFO"),
@@ -601,14 +620,14 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
                  "tradeCoverage": trade_coverage,
                  "warmupTradeCoverage": warmup_coverage,
                  "behaviorReuse": ("unverified_full_window_forces_legacy"
-                                   if legacy_equivalent and not optimize_yield else None),
+                                   if legacy_equivalent and not observed_bids else None),
                  "featureCache": {"hits": feature_cache.hits, "misses": feature_cache.misses,
                                   "accountStateShared": False} if feature_cache else None},
-        "baselines": ["A", "B"],
+        "baselines": list(baselines),
         "variants": {label: {"versionId": _policy_id(policy), "policy": policy.__dict__, "signalMode": mode}
                      for label, (policy, mode) in variants.items()},
         "scenarios": results,
-        "comparison": {"strategyLabels": ["A", "B", "C"],
+        "comparison": {"strategyLabels": list(variants),
                        "scenarioResults": [{"id": name, "available": row["dataUsable"],
                                             "pass": row["passed"],
                                             "validation": {base: comparison["validationGain"]
@@ -627,6 +646,11 @@ def _evaluate_strategies(store, active_policy, principal, days=90, now_ms=None,
     if screening is not None:
         result["trainingScreen"] = screening
         result["selection"]["baselinePolicyFingerprint"] = canonical_policy_fingerprint(active_policy)
+    if full_window_only:
+        result["selection"].update(
+            baselinePolicy=vars(active_policy), baselinePolicyFingerprint=canonical_policy_fingerprint(active_policy),
+            signalModes={label: mode for label, (_, mode) in variants.items()},
+        )
     return json_decimal(result)
 
 

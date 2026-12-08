@@ -291,6 +291,10 @@ def parse_args(argv=None):
         "--apply-validated-yield", metavar="REPORT_JSON",
         help="offline: verify the complete yield evidence and activate its exact candidate policy",
     )
+    validation.add_argument(
+        "--apply-validated-full-window", metavar="REPORT_JSON",
+        help="offline: verify the window-only evidence and activate its exact candidate policy",
+    )
     parser.add_argument("--research-days", type=int, default=90, help="number of days used for backfill/evaluation")
     parser.add_argument("--principal", default="10000", help="offline evaluation principal in USD")
     parser.add_argument("-key", "--apikey", help="Bitfinex API key")
@@ -737,7 +741,8 @@ def commit_dashboard_strategy(config_path, payload, app_context=None, *, require
             gate = validation_status(store, policy)
             if not gate["approved"]:
                 raise ApiRequestError("候选策略尚未通过真实数据验收", "V36_VALIDATION_REQUIRED", 409, details=gate)
-            activation_details = {"reportDigest": gate.get("reportDigest")}
+            if not policy.enable_full_7d_with_legacy_pricing:
+                activation_details = {"reportDigest": gate.get("reportDigest")}
         serialized = (current["policy"] if strategy_v3_semantically_equal(policy, active_policy)
                       else json_decimal(vars(policy)))
         try:
@@ -2074,44 +2079,72 @@ def migrate_legacy_state(context, store):
 
 
 def run_offline_commands(args, settings, context):
-    ensure_offline_database_access(context)
+    if not getattr(args, "apply_validated_full_window", None):
+        ensure_offline_database_access(context)
+        return _run_offline_commands(args, settings, context)
+    lock = LiveProcessLock(context.live_lock_path)
+    if not lock.acquire(context.config_path, {"role": "strategy_save"}):
+        raise ConfigError("Window-only activation requires exclusive access to the strategy state.")
+    try:
+        return _run_offline_commands(args, settings, context)
+    finally:
+        lock.release()
+
+
+def _run_offline_commands(args, settings, context):
     store = LendingStateStore(context.state_db_path, clock=context.now)
     results = {}
     yield_report = getattr(args, "apply_validated_yield", None)
-    report_path = yield_report or getattr(args, "apply_validated_v36", None)
+    full_window_report = getattr(args, "apply_validated_full_window", None)
+    report_path = full_window_report or yield_report or getattr(args, "apply_validated_v36", None)
     if report_path:
         from V36Validation import (
-            ENGINE_VERSION, YIELD_ENGINE_VERSION, canonical_policy_fingerprint, create_validation_certificate,
+            ENGINE_VERSION, FULL_WINDOW_ENGINE_VERSION, YIELD_ENGINE_VERSION, canonical_policy_fingerprint,
+            create_validation_certificate, policy_fingerprints_with_pre_v371_compatibility,
         )
 
         with open(report_path, encoding="utf-8") as evidence:
             report = json.load(evidence)
-        if report.get("engineVersion") != (YIELD_ENGINE_VERSION if yield_report else ENGINE_VERSION):
+        engine_version = (FULL_WINDOW_ENGINE_VERSION if full_window_report else
+                          YIELD_ENGINE_VERSION if yield_report else ENGINE_VERSION)
+        if report.get("engineVersion") != engine_version:
             raise ValueError("Validation report engine does not match the requested activation command")
         candidate = policy_v3_with_overrides(StrategyPolicyV3(), report["selection"]["candidatePolicy"])
         validate_policy_v3(candidate, require_live_floors=True)
         active = store.strategy("ACTIVE")
         base = strategy_v3_from_record(active) if active else settings.strategy_v3
         changes = {"quick_pricing_mode", "quick_start_premium_apr_points"}
-        if yield_report:
-            current_fingerprint = canonical_policy_fingerprint(base)
-            if current_fingerprint not in {report["selection"].get("baselinePolicyFingerprint"),
-                                           canonical_policy_fingerprint(candidate)}:
+        if full_window_report:
+            if active is None or store.strategy("PENDING") is not None:
+                raise ValueError("Window-only activation requires an active baseline and no pending strategy.")
+            if canonical_policy_fingerprint(base) not in {report["selection"].get("baselinePolicyFingerprint"),
+                                                           canonical_policy_fingerprint(candidate)}:
+                raise ValueError("Current strategy differs from the window-only report baseline")
+            changes = {"enable_full_7d_with_legacy_pricing"}
+        elif yield_report:
+            accepted = {report["selection"].get("baselinePolicyFingerprint"), canonical_policy_fingerprint(candidate)}
+            if not accepted.intersection(policy_fingerprints_with_pre_v371_compatibility(base)):
                 raise ValueError("Current strategy differs from the yield report baseline")
             changes.update((*strategy_layer.BORROW_DEPTH_POLICY_FIELDS, "short_share", "medium_share", "long_share"))
         unchanged = set(vars(base)) - changes
         if any(getattr(base, name) != getattr(candidate, name) for name in unchanged):
+            if full_window_report:
+                raise ValueError("Window-only activation cannot change any other strategy controls")
             if yield_report:
                 raise ValueError("Yield activation cannot change floors, limits or other untested controls")
             raise ValueError("V3.6 activation cannot change allocation, floors, limits or other existing controls")
         certificate = create_validation_certificate(store, report, candidate)
-        version = store.save_strategy(json_decimal(vars(candidate)), status="PENDING")
-        activated = store.strategy("ACTIVE")
-        if activated is None or activated["version_id"] != version:
-            activated = store.activate_pending_strategy(reason="V3.6 complete evidence gate passed")
-        store.record_v36_activation({"strategyVersion": version, "reportDigest": certificate["reportDigest"]})
+        activated = active
+        if activated is None or not strategy_v3_semantically_equal(base, candidate):
+            store.save_strategy(json_decimal(vars(candidate)), status="PENDING")
+            activated = store.activate_pending_strategy(reason=f"{engine_version} complete evidence gate passed")
+        if not full_window_report:
+            store.record_v36_activation({"strategyVersion": activated["version_id"],
+                                         "reportDigest": certificate["reportDigest"]})
         mirror_active_strategy_v3(context.config_path, candidate)
-        results["yieldActivation" if yield_report else "v36Activation"] = {
+        activation_key = ("fullWindowActivation" if full_window_report else
+                          "yieldActivation" if yield_report else "v36Activation")
+        results[activation_key] = {
             "strategyVersion": activated["version_id"], "reportDigest": certificate["reportDigest"],
         }
     if args.migrate_legacy:
@@ -2142,7 +2175,7 @@ def main(argv=None):
     args = parse_args(argv)
     offline_requested = any((
         args.migrate_legacy, args.backfill_market_data, args.evaluate_strategy,
-        args.apply_validated_v36, args.apply_validated_yield,
+        args.apply_validated_v36, args.apply_validated_yield, args.apply_validated_full_window,
     ))
     project_root = os.path.abspath(os.path.dirname(__file__))
     args.config = AppContext.for_project(project_root, config_path=args.config).config_path

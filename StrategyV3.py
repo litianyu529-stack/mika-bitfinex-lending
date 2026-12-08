@@ -220,6 +220,7 @@ class StrategyPolicyV3:
     ws_fallback_seconds: int = 300
     rest_stale_seconds: int = 60
     market_retention_days: int = 90
+    enable_full_7d_with_legacy_pricing: bool = False
     enable_depth_pricing: bool = False
     enable_small_balance_allocation: bool = False
     enable_depth_repricing: bool = False
@@ -230,7 +231,11 @@ class StrategyPolicyV3:
 
     @property
     def requires_validation(self):
-        return self.uses_borrow_depth or self.quick_pricing_mode == EXECUTABLE_QUICK_MODE
+        return self.requests_full_history or self.uses_borrow_depth
+
+    @property
+    def requests_full_history(self):
+        return self.enable_full_7d_with_legacy_pricing or self.quick_pricing_mode == EXECUTABLE_QUICK_MODE
 
     def floor_apr(self, pool):
         return getattr(self, f"{pool}_floor_apr")
@@ -305,6 +310,7 @@ V3_FIELD_CONVERTERS = {
     "ws_fallback_seconds": int,
     "rest_stale_seconds": int,
     "market_retention_days": int,
+    "enable_full_7d_with_legacy_pricing": _bool,
     **dict.fromkeys(BORROW_DEPTH_POLICY_FIELDS, _bool),
 }
 
@@ -325,6 +331,10 @@ def validate_policy_v3(policy, require_live_floors=False):
         raise ValueError("strategy v3 currently supports USD only")
     if policy.quick_pricing_mode not in {LEGACY_QUICK_MODE, EXECUTABLE_QUICK_MODE}:
         raise ValueError("quick_pricing_mode must be EXPLORATION_V4 or EXECUTABLE_PREMIUM_V1")
+    if policy.enable_full_7d_with_legacy_pricing and (
+        policy.quick_pricing_mode != LEGACY_QUICK_MODE or policy.uses_borrow_depth
+    ):
+        raise ValueError("The full seven-day window requires legacy pricing and disabled borrow-depth controls.")
     if not policy.quick_start_premium_apr_points.is_finite() or not 0 <= policy.quick_start_premium_apr_points <= 1:
         raise ValueError("quick_start_premium_apr_points must be 0-1 net APR percentage points")
     if sum(policy.pool_shares().values(), D("0")) != D("100"):

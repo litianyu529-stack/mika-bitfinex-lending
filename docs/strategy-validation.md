@@ -55,3 +55,17 @@ python scripts/validate_v36.py --database $db
 回放从同样的可用本金起步，依照各情景的确认延迟模拟在当时可见借盘上的成交。借盘数量有限，后续快照中的相同借盘只按观测到的增量补充。公开成交按方向模拟，借款方主动成交才消耗虚拟挂单。报告提供成交、等待、撤挂、长期本金天数变化，以及 120 天订单按实际占用时间分组的回款金额。
 
 报告默认保存为 `yield-validation-report.json`。包含完整增益证据的报告可由 `lendingbot.py --apply-validated-yield` 离线验收，要求报告的基线与当前策略相符。验收绑定完整候选参数，资金底线、限额和其他未测试设置随当前策略继承。
+
+## V3.7.1 完整 7 天窗口对照
+
+`enable_full_7d_with_legacy_pricing` 默认关闭。候选只替换成交行情输入，快速层沿用 `EXPLORATION_V4`，三个借盘深度优化开关关闭，其他策略字段继承现行基线。运行时要求独立的窗口验收凭证和可用的完整窗口，状态页显示实际窗口模式及回退原因。
+
+在带有原 ACTIVE 策略的隔离库中运行固定 A/C 对照。原始 90 天研究区间已固定在对应目录的 `research-window.json` 中。
+
+```powershell
+python scripts/validate_v36.py --database "$db" --principal 13592.90521037 --full-window-only
+```
+
+默认报告为隔离库旁的 `full-window-validation-report.json`。它绑定 A（最近 2 万笔）与 C（完整 7 天）两份策略和历史输入模式。七天预热和 90 天成交覆盖、验证和测试各至少七天新鲜盘口、十二组回款与执行数据均可用，才进入收益判定。每组验证、测试净收益和末段三天移动块 95% 置信区间下限均须为正。
+
+单独确认启用时，停下 LIVE Worker，再使用 `lendingbot.py --apply-validated-full-window REPORT_JSON` 核对原版事件报告与当前策略。独立观察报告及 V3.6 报告不能用于该入口。挂单继续继承原链及调价计时。

@@ -1,4 +1,4 @@
-# Mika Lending Bot 0.3.6.2 · Bitfinex USD 自动放贷
+# Mika Lending Bot 0.3.7.1 · Bitfinex USD 自动放贷
 
 [![Windows verification](https://github.com/litianyu529-stack/mika-bitfinex-lending/actions/workflows/windows-verify.yml/badge.svg?branch=V4)](https://github.com/litianyu529-stack/mika-bitfinex-lending/actions/workflows/windows-verify.yml)
 [![Release](https://img.shields.io/github/v/release/litianyu529-stack/mika-bitfinex-lending)](https://github.com/litianyu529-stack/mika-bitfinex-lending/releases)
@@ -9,6 +9,9 @@
 
 > [!WARNING]
 > 本项目会在 Bitfinex 账户中执行真实资金操作，不承诺收益。首次使用请保持 Dashboard 为 `PAUSED`，核对 API 权限、资金上限和最低净 APR，并从小额资金开始。
+
+V3.7.1 增加完整 7 天成交窗口与原策略规则的独立对照。开关默认关闭，普通启动继续使用已保存的策略。
+详见 [V3.7.1 验收流程](docs/strategy-validation.md#v371-完整-7-天窗口对照)。
 
 ## 功能概览
 

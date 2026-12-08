@@ -124,6 +124,7 @@ V3_BOOL_FIELDS = {
     "enable_frr_delta_variable",
     "enable_hidden",
     "adopt_external_offers",
+    "enable_full_7d_with_legacy_pricing",
     *BORROW_DEPTH_POLICY_FIELDS,
 }
 V3_INT_FIELDS = {
@@ -341,7 +342,8 @@ def _added_strategy_defaults_are_compatible(record, canonical):
     if not isinstance(raw, dict):
         return False
     quick_defaults = {"quick_pricing_mode": "EXPLORATION_V4", "quick_start_premium_apr_points": "0.10"}
-    defaults = {**quick_defaults, **dict.fromkeys(BORROW_DEPTH_POLICY_FIELDS, False)}
+    defaults = {**quick_defaults, "enable_full_7d_with_legacy_pricing": False,
+                **dict.fromkeys(BORROW_DEPTH_POLICY_FIELDS, False)}
     missing = set(canonical) - set(raw)
     if not missing or not missing <= defaults.keys() or missing.intersection(quick_defaults) not in (
         set(), set(quick_defaults),

@@ -358,7 +358,7 @@ class LendingRuntimeV3:
 
     def _market_signals(self, snapshot, policy, now_ms=None):
         self._validation_status = validation_status(self.store, policy)
-        requested = policy.quick_pricing_mode == EXECUTABLE_QUICK_MODE
+        requested = policy.requests_full_history
         enabled = requested and self._validation_status["approved"]
         window = None
         if self.history is not None:
@@ -375,7 +375,9 @@ class LendingRuntimeV3:
             snapshot["book"], snapshot["trades"], self._stats, policy, now,
             window_snapshot=window if enabled else None,
         )
-        signals["quickPricingEnabled"] = bool(enabled and signals.get("completeWindowUsable"))
+        signals["quickPricingEnabled"] = bool(
+            enabled and policy.quick_pricing_mode == EXECUTABLE_QUICK_MODE and signals.get("completeWindowUsable")
+        )
         observed = snapshot.get("bookObservedAtMs")
         signals["borrowDepthFresh"] = bool(
             policy.uses_borrow_depth and self._validation_status["approved"] and snapshot.get("book")
@@ -389,6 +391,8 @@ class LendingRuntimeV3:
             reason = "VALIDATION_GATE_NOT_PASSED"
         elif not signals.get("completeWindowUsable"):
             reason = (window or {}).get("state", "HISTORY_UNAVAILABLE")
+            if reason == "READY":
+                reason = "HISTORY_SNAPSHOT_REJECTED"
         self._history_status = {
             key: value for key, value in (window or {}).items()
             if key not in {"global", "windows", "periodDemand", "byPeriod", "periodWindows"}
@@ -539,7 +543,7 @@ class LendingRuntimeV3:
         if start_websocket:
             self.hub.start()
         if self.history is not None:
-            if (self.policy.quick_pricing_mode == EXECUTABLE_QUICK_MODE
+            if (self.policy.requests_full_history
                     and validation_status(self.store, self.policy)["approved"]):
                 self.history.snapshot(self.policy)
             self.history.start()
@@ -2544,7 +2548,7 @@ class LendingRuntimeV3:
                 reason="incompatible offers confirmed absent",
             )
             self.policy = pending_policy
-            if pending_policy.requires_validation:
+            if pending_policy.requires_validation and not pending_policy.enable_full_7d_with_legacy_pricing:
                 self.store.record_v36_activation({"strategyVersion": pending["version_id"]}, now_ms)
             self._apply_policy_runtime_settings()
             if self.on_policy_activated is not None:

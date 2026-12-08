@@ -505,6 +505,7 @@
             V35_CONFIGURED: "配置使用原机制", VALIDATION_GATE_NOT_PASSED: "候选未通过验收",
             WARMING: "七天统计恢复中", BACKFILLING: "七天覆盖核验中", STALE: "统计已过期",
             DEGRADED: "行情核验失败", HISTORY_UNAVAILABLE: "行情统计不可用",
+            HISTORY_SNAPSHOT_REJECTED: "行情快照与当前策略不匹配或已失效",
         };
         byId("v3HistoryMode").textContent = history.inputMode === "COMPLETE_WINDOW"
             ? "完整七天／分期限" : `V3.5 · ${fallbackLabels[history.fallbackReason] || history.fallbackReason || "等待新状态"}`;

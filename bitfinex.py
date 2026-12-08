@@ -14,7 +14,7 @@ from math import ceil
 from DomainTypes import WriteOutcome, WriteResult
 
 
-APP_VERSION = "0.3.6.2"
+APP_VERSION = "0.3.7.1"
 
 
 class BitfinexApiError(Exception):
