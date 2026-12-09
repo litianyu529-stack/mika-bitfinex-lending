@@ -81,6 +81,7 @@ function Assert-SafeDashboardReplacement {
 try {
     Set-Location -LiteralPath $Root
     $CodeRoot = Get-CodeRoot
+    $KnownRoots = @([IO.Path]::GetFullPath($Root), $CodeRoot)
     $Python = Resolve-Python
     $buildArgs = @($Python.Prefix) + @("-c",
         "import sys; sys.path.insert(0, sys.argv[1]); import lendingbot; print(lendingbot.dashboard_build_id())", $CodeRoot)
@@ -94,7 +95,7 @@ try {
         $lock = Get-LockMetadata "lendingbot-dashboard.lock"
         $newIdentity = $health -and $health.service -eq "mika-lending-dashboard-v3" -and
             [IO.Path]::GetFullPath([string]$health.configPath) -eq $ConfigPath -and
-            [IO.Path]::GetFullPath([string]$health.projectRoot) -eq [IO.Path]::GetFullPath($Root) -and
+            [IO.Path]::GetFullPath([string]$health.projectRoot) -in $KnownRoots -and
             [int]$health.pid -eq $pidValue -and $lock -and [int]$lock.pid -eq $pidValue -and
             [string]$lock.buildId -eq [string]$health.buildId -and
             [IO.Path]::GetFullPath([string]$lock.configPath) -eq $ConfigPath
@@ -133,7 +134,7 @@ try {
                 $process.CommandLine -match '(?i)lendingbot\.py' -and $process.CommandLine -match '(?i)--dashboard' -and
                 [string]$lock.role -eq "dashboard" -and [string]$lock.service -eq "mika-lending-dashboard-v3" -and
                 [IO.Path]::GetFullPath([string]$lock.configPath) -eq $ConfigPath -and
-                [IO.Path]::GetFullPath([string]$lock.projectRoot) -eq [IO.Path]::GetFullPath($Root)
+                [IO.Path]::GetFullPath([string]$lock.projectRoot) -in $KnownRoots
             if ($headlessIdentity) {
                 Assert-SafeDashboardReplacement
                 Write-Host "Safely replacing headless Dashboard PID $pidValue..."
