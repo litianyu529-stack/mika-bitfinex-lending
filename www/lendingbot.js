@@ -733,7 +733,7 @@ function renderStatus() {
     $("railSync").textContent = status.last_update || "--";
 
     const versionLabel = status.applicationVersion
-        ? `V${status.applicationVersion.split(".").slice(1, 3).join(".")}` : "V3.5";
+        ? `V${status.applicationVersion.replace(/^0\./, "")}` : "V3.5";
     const badge = $("statusSchemaBadge");
     badge.textContent = !valid ? "等待实盘状态" : (stale ? "状态已过期" : `${versionLabel} · ${mode}`);
     badge.classList.toggle("invalid", !valid || stale || Boolean(safeReason)

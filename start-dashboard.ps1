@@ -2,6 +2,7 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ConfigPath = [IO.Path]::GetFullPath((Join-Path $Root "default.cfg"))
+$ReleasePath = Join-Path $Root ".state\dashboard-release.json"
 $AppUrl = "http://127.0.0.1:8000/lendingbot.html?launch=$([Guid]::NewGuid().ToString('N'))#overview"
 
 function Resolve-Python {
@@ -26,8 +27,8 @@ function Get-Listener {
     return Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
 }
 
-function Get-DashboardLockMetadata {
-    $path = Join-Path $Root ".state\lendingbot-dashboard.lock"
+function Get-LockMetadata([string]$Name) {
+    $path = Join-Path $Root ".state\$Name"
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     $stream = $null
     $reader = $null
@@ -55,10 +56,34 @@ function Get-DashboardLockMetadata {
     }
 }
 
+function Get-CodeRoot {
+    if (-not (Test-Path -LiteralPath $ReleasePath)) { return $Root }
+    $release = Get-Content -LiteralPath $ReleasePath -Raw | ConvertFrom-Json
+    if ($release.codeRoot -isnot [string] -or -not [IO.Path]::IsPathRooted($release.codeRoot)) {
+        throw "The installed Dashboard release does not specify an absolute source directory."
+    }
+    $path = [IO.Path]::GetFullPath($release.codeRoot)
+    if (-not (Test-Path -LiteralPath (Join-Path $path "lendingbot.py") -PathType Leaf)) {
+        throw "The installed Dashboard release is unavailable: $path"
+    }
+    return $path
+}
+
+function Assert-SafeDashboardReplacement {
+    $workerLock = Get-LockMetadata "lendingbot-live.lock"
+    if (-not $workerLock -or -not $workerLock.pid) { return }
+    $worker = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$workerLock.pid)" -ErrorAction SilentlyContinue
+    if ($worker -and $worker.CommandLine -match '(?i)lendingbot\.py' -and $worker.CommandLine -match '(?i)--live') {
+        throw "A live Worker is running. Use its Dashboard to stop it before switching Dashboard releases."
+    }
+}
+
 try {
     Set-Location -LiteralPath $Root
+    $CodeRoot = Get-CodeRoot
     $Python = Resolve-Python
-    $buildArgs = @($Python.Prefix) + @("-c", "import lendingbot; print(lendingbot.dashboard_build_id())")
+    $buildArgs = @($Python.Prefix) + @("-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); import lendingbot; print(lendingbot.dashboard_build_id())", $CodeRoot)
     $ExpectedBuild = (& $Python.File @buildArgs | Select-Object -Last 1).Trim()
     if (-not $ExpectedBuild) { throw "Unable to calculate the Dashboard build ID." }
 
@@ -66,7 +91,7 @@ try {
     if ($listener) {
         $pidValue = [int]$listener.OwningProcess
         $health = Get-DashboardHealth
-        $lock = Get-DashboardLockMetadata
+        $lock = Get-LockMetadata "lendingbot-dashboard.lock"
         $newIdentity = $health -and $health.service -eq "mika-lending-dashboard-v3" -and
             [IO.Path]::GetFullPath([string]$health.configPath) -eq $ConfigPath -and
             [IO.Path]::GetFullPath([string]$health.projectRoot) -eq [IO.Path]::GetFullPath($Root) -and
@@ -88,6 +113,7 @@ try {
                 throw "Port 8000 is owned by an unverified process (PID $pidValue, $name). The launcher will not terminate it."
             }
         }
+        Assert-SafeDashboardReplacement
         Write-Host "Safely replacing Dashboard PID $pidValue..."
         Stop-Process -Id $pidValue -Force
         $released = $false
@@ -99,7 +125,7 @@ try {
     } else {
         # Recover an older/headless Dashboard whose HTTP thread died while its
         # main process continued holding the single-instance lock.
-        $lock = Get-DashboardLockMetadata
+        $lock = Get-LockMetadata "lendingbot-dashboard.lock"
         if ($lock -and $lock.pid) {
             $pidValue = [int]$lock.pid
             $process = Get-CimInstance Win32_Process -Filter "ProcessId=$pidValue" -ErrorAction SilentlyContinue
@@ -109,6 +135,7 @@ try {
                 [IO.Path]::GetFullPath([string]$lock.configPath) -eq $ConfigPath -and
                 [IO.Path]::GetFullPath([string]$lock.projectRoot) -eq [IO.Path]::GetFullPath($Root)
             if ($headlessIdentity) {
+                Assert-SafeDashboardReplacement
                 Write-Host "Safely replacing headless Dashboard PID $pidValue..."
                 Stop-Process -Id $pidValue -Force
                 Wait-Process -Id $pidValue -Timeout 10 -ErrorAction SilentlyContinue
@@ -116,7 +143,10 @@ try {
         }
     }
 
-    $startArgs = @($Python.Prefix) + @("lendingbot.py", "--dashboard")
+    $startArgs = @($Python.Prefix) + @(('"{0}"' -f (Join-Path $CodeRoot "lendingbot.py")), "--dashboard")
+    if ($CodeRoot -ne $Root) {
+        $startArgs += @("--runtime-root", ('"{0}"' -f $Root), "--config", ('"{0}"' -f $ConfigPath))
+    }
     Start-Process -FilePath $Python.File -ArgumentList $startArgs -WorkingDirectory $Root -WindowStyle Hidden
 
     $ready = $false
