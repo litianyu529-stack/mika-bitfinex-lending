@@ -1,7 +1,9 @@
 """Measure Bitfinex connectivity through a local proxy without authentication."""
 
 import argparse
+import http.client
 import json
+import ssl
 import sys
 import time
 from datetime import datetime, timezone
@@ -34,6 +36,50 @@ def probe_rest(opener):
             raise ValueError("unexpected Bitfinex funding ticker")
 
 
+def probe_stages(proxy, row):
+    """Measure the local listener, CONNECT tunnel, verified TLS and public REST separately."""
+    host = "api-pub.bitfinex.com"
+    context = ssl.create_default_context()
+    conn = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=8)
+    try:
+        def timed(stage, action):
+            row["stage"] = stage
+            started = time.monotonic()
+            try:
+                return action()
+            finally:
+                row[stage + "_ms"] = round((time.monotonic() - started) * 1000)
+
+        timed("proxy_tcp", conn.connect)
+        def connect_tunnel():
+            conn.sock.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii"))
+            with http.client.HTTPResponse(conn.sock) as tunnel:
+                tunnel.begin()
+                if tunnel.status != 200:
+                    row["status_code"] = tunnel.status
+                    raise ConnectionError("CONNECT failed")
+
+        timed("proxy_connect", connect_tunnel)
+        conn.sock = timed("tls", lambda: context.wrap_socket(conn.sock, server_hostname=host))
+        for name, path in (("book", "book/fUSD/P0?len=250"), ("trades", "trades/fUSD/hist?limit=25")):
+            if not conn.sock:
+                row["peer_closed"] = True
+                break
+            def read():
+                conn.request("GET", "/v2/" + path, headers={
+                    "Host": host, "Accept": "application/json",
+                    "User-Agent": f"Bitfinex-lendingbot/{APP_VERSION} Python",
+                })
+                with conn.getresponse() as response:
+                    row[name + "_status"] = response.status
+                    if response.status != 200 or not isinstance(json.load(response), list):
+                        raise ValueError("invalid market response")
+            timed(name, read)
+        row.pop("stage", None)
+    finally:
+        conn.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
@@ -50,9 +96,10 @@ def main():
         parser.error("the current proxy bypass list excludes api-pub.bitfinex.com")
     opener = build_opener(ProxyHandler({"https": args.proxy}))
     probes = (
-        ("rest_public", lambda: probe_rest(opener)),
-        ("ws_public", lambda: probe_ws("api-pub.bitfinex.com", args.proxy)),
-        ("ws_account_host", lambda: probe_ws("api.bitfinex.com", args.proxy)),
+        ("stages", lambda row: probe_stages(proxy, row)),
+        ("rest_public", lambda row: probe_rest(opener)),
+        ("ws_public", lambda row: probe_ws("api-pub.bitfinex.com", args.proxy)),
+        ("ws_account_host", lambda row: probe_ws("api.bitfinex.com", args.proxy)),
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + args.duration_seconds
@@ -63,7 +110,7 @@ def main():
                 started = time.monotonic()
                 row = {"time": datetime.now(timezone.utc).isoformat(), "channel": channel}
                 try:
-                    check()
+                    check(row)
                     row["ok"] = True
                 except Exception as exc:
                     row.update(ok=False, **error_fields(exc))

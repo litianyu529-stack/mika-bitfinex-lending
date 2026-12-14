@@ -2286,7 +2286,7 @@ def main(argv=None):
     diagnostics_path = os.path.join(os.path.dirname(settings.state_db_file), "connection-events.jsonl")
     diagnostics = ConnectionDiagnostics(diagnostics_path)
     diagnostics.worker_started()
-    client = Bitfinex(settings.api_key, settings.api_secret, diagnostics=diagnostics)
+    client = Bitfinex(settings.api_key, settings.api_secret, diagnostics=diagnostics, pooled_reads=True)
     state_store_v3 = LendingStateStore(settings.state_db_file, clock=context.now)
     active, active_policy = ensure_active_strategy_v3(state_store_v3, settings)
     if active["version_id"] != preflight_version or state_store_v3.strategy("DRAFT") is not None:
