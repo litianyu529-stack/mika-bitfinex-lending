@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import socket
 import threading
@@ -10,6 +11,8 @@ from urllib import error, parse, request
 
 from email.utils import parsedate_to_datetime
 from math import ceil
+
+import urllib3
 
 from DomainTypes import WriteOutcome, WriteResult
 
@@ -123,10 +126,14 @@ class Bitfinex:
         read_retry_delays=READ_RETRY_DELAYS,
         retry_sleeper=time.sleep,
         diagnostics=None,
+        pooled_reads=False,
     ):
         self.api_key = api_key or ""
         self.api_secret = api_secret or ""
         self.timeout = timeout
+        self.pooled_reads = pooled_reads
+        self._read_pools = {}
+        self._pool_lock = threading.Lock()
         self.read_retry_delays = tuple(float(delay) for delay in read_retry_delays)
         self.retry_sleeper = retry_sleeper
         self.diagnostics = diagnostics
@@ -223,7 +230,35 @@ class Bitfinex:
                 return response
 
     def _open_request(self, req):
-        return request.urlopen(req, timeout=self.timeout)
+        public = req.get_method() == "GET" and req.full_url.startswith(self.PUBLIC_BASE_URL + "/v2/")
+        account = req.get_method() == "POST" and req.full_url.startswith(self.AUTH_BASE_URL + "/v2/auth/r/")
+        if not self.pooled_reads or not (public or account):
+            return request.urlopen(req, timeout=self.timeout)
+
+        host = parse.urlsplit(req.full_url).hostname
+        proxy = None if request.proxy_bypass(host) else request.getproxies().get("https")
+        path = parse.urlsplit(req.full_url).path
+        budget = 12 if account else 20 if path.startswith("/v2/trades/") else 8
+        timeout = urllib3.Timeout(total=min(self.timeout, budget), connect=min(self.timeout, 6))
+        try:
+            with self._pool_lock:
+                route, pool = self._read_pools.get(host, (None, None))
+                if pool is None or route != proxy:
+                    if pool is not None:
+                        pool.clear()
+                    pool = urllib3.ProxyManager(proxy) if proxy else urllib3.PoolManager()
+                    self._read_pools[host] = (proxy, pool)
+            # Only the outer retry loop may resend a read. Signed requests need a fresh nonce.
+            response = pool.request(
+                req.get_method(), req.full_url, body=req.data, headers=dict(req.header_items()),
+                timeout=timeout, retries=False, redirect=False, preload_content=True,
+            )
+        except urllib3.exceptions.HTTPError as exc:
+            raise OSError(type(exc).__name__) from exc
+        body = io.BytesIO(response.data)
+        if not 200 <= response.status < 300:
+            raise error.HTTPError(req.full_url, response.status, response.reason, response.headers, body)
+        return body
 
     def _request_json_once(self, url, method="GET", data=None, headers=None, ambiguous_on_failure=False):
         data_bytes = None
@@ -299,7 +334,9 @@ class Bitfinex:
         endpoint = _auth_endpoint(path)
         with self._auth_lock:
             body = self._body(payload)
-            delays = () if ambiguous_on_failure else self.read_retry_delays
+            # Let the ledger worker reschedule instead of monopolizing the signing lock.
+            background = self.pooled_reads and endpoint == "ledgers_history"
+            delays = () if ambiguous_on_failure or background else self.read_retry_delays
             channel = "rest_write" if ambiguous_on_failure else "rest_account"
             started = time.monotonic()
             for attempt in range(len(delays) + 1):

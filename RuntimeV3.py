@@ -326,7 +326,8 @@ class LendingRuntimeV3:
         self.diagnostics = diagnostics
         self.history = history_service
         if self.history is None and hub is None and isinstance(client, Bitfinex):
-            self.history = MarketHistoryService(store, Bitfinex("", "", diagnostics=diagnostics), clock=clock)
+            background = Bitfinex(diagnostics=diagnostics, pooled_reads=True, read_retry_delays=())
+            self.history = MarketHistoryService(store, background, clock=clock)
         self.hub = hub or BitfinexMarketDataHub(
             client.api_key,
             client.api_secret,
@@ -706,6 +707,12 @@ class LendingRuntimeV3:
         )
 
     def sync_rest(self, include_history=False, now_ms=None):
+        if isinstance(self.history, MarketHistoryService):
+            with self.history.public_read_limiter.foreground():
+                return self._sync_rest(include_history, now_ms)
+        return self._sync_rest(include_history, now_ms)
+
+    def _sync_rest(self, include_history, now_ms):
         now = int(now_ms if now_ms is not None else self.clock() * 1000)
         episode = self.store.recovery_status()
         network_recovery = episode["active"] and is_live_network_recovery(episode["category"], episode["targetMode"])
@@ -732,6 +739,8 @@ class LendingRuntimeV3:
                 trade_generation = self.hub.fresh_public_trade_generation(int(self.clock() * 1000))
                 if trade_generation is None:
                     raise
+                if isinstance(self.history, MarketHistoryService):
+                    self.history.public_read_limiter.back_off(exc, 30)
                 trade_failure = exc
         raw_stats = self.client.funding_stats(symbol, start=now - 7 * 86_400_000, end=now, limit=250)
         raw_wallets, account_snapshot = self._read_rest_account(symbol)

@@ -12,6 +12,7 @@ import math
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from decimal import Decimal
 
@@ -401,9 +402,34 @@ class SharedPublicRateLimiter:
         self._next = 0.0
         self._lock = threading.Lock()
 
-    def try_acquire(self):
+        self._foreground = 0
+        self._background_after = 0.0
+
+    @contextmanager
+    def foreground(self):
+        with self._lock:
+            self._foreground += 1
+        try:
+            yield
+        except Exception as exc:
+            self.back_off(exc, 30)
+            raise
+        finally:
+            with self._lock:
+                self._foreground -= 1
+
+    def back_off(self, exc, seconds):
+        if getattr(exc, "status_code", None) == 429:
+            self.defer(max(seconds, getattr(exc, "retry_after_seconds", 0)))
+        else:
+            with self._lock:
+                self._background_after = max(self._background_after, self.clock() + seconds)
+
+    def try_acquire(self, *, background=False):
         with self._lock:
             now = self.clock()
+            if background and (self._foreground or now < self._background_after):
+                return False
             if now < self._next:
                 return False
             self._next = now + self.minimum_interval
@@ -722,7 +748,7 @@ class MarketHistoryService:
                     jobs.append((start, end))
         if not jobs:
             return
-        if not self.public_read_limiter.try_acquire():
+        if not self.public_read_limiter.try_acquire(background=True):
             return
         start, end = jobs.popleft()
         try:
@@ -771,7 +797,7 @@ class MarketHistoryService:
             jobs.appendleft((start, end))
             self._last_error = str(exc)[:300]
             self._backfill_failures += 1
-            self.public_read_limiter.defer(min(120, 4.1 * 2 ** min(self._backfill_failures, 5)))
+            self.public_read_limiter.back_off(exc, min(120, 4.1 * 2 ** min(self._backfill_failures, 5)))
 
     def process_once(self, now_ms=None, backfill=True):
         now = int(now_ms if now_ms is not None else self.clock() * 1000)
