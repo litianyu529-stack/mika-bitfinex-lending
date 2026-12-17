@@ -9,6 +9,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from decimal import Decimal
 
+from bitfinex import APP_LABEL, APP_VERSION
 from WriteRecovery import can_clear_ambiguous_pause, restart_transition, unique_unbound_candidate
 from ExchangeModels import funding_offer_effective_rate
 from Recovery import (
@@ -35,8 +36,8 @@ AUTO_RECOVERABLE_PAUSE_REASONS = {
 }
 LEGACY_REPRICE_CURVE = "LEGACY"
 EXACT_TERM_EXPLORATION_CURVE = "EXACT_TERM_EXPLORATION_V4"
-CURRENT_RELEASE = "0.3.7.2"
-CURRENT_RELEASE_LABEL = "V3.7.2"
+CURRENT_RELEASE = APP_VERSION
+CURRENT_RELEASE_LABEL = APP_LABEL
 CURRENT_SCHEMA_VERSION = 19
 SCHEMA_FAMILY = "v3"
 STATISTICS_WINDOWS = {"1d": 1, "7d": 7, "30d": 30, "90d": 90, "all": None}

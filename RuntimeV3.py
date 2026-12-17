@@ -3,6 +3,7 @@ import time
 from decimal import ROUND_DOWN
 
 from bitfinex import (
+    APP_LABEL,
     APP_VERSION,
     FUNDING_OFFER_TYPES,
     HIDDEN_OFFER_FLAG,
@@ -1540,7 +1541,7 @@ class LendingRuntimeV3:
             if runtime["mode"] == "PAUSED" and runtime.get("safe_reason"):
                 self.log.refreshStatus(f"PAUSED：{runtime.get('safe_reason') or '策略已暂停'}")
             else:
-                self.log.refreshStatus(f"V3.7.2 {runtime['mode']} 状态已同步。")
+                self.log.refreshStatus(f"{APP_LABEL} {runtime['mode']} 状态已同步。")
         return status
 
     def _submit_plan(
@@ -1653,7 +1654,7 @@ class LendingRuntimeV3:
                 break
             else:
                 self.store.reject_intent(intent["id"], result.error)
-                self._log(f"USD v3 挂单被明确拒绝：{result.error}")
+                self._log(f"{APP_LABEL} USD 挂单被明确拒绝：{result.error}")
                 if result.category == "BALANCE_DRIFT":
                     self.store.set_mode("PAUSED", "AUTO_RECOVERY:BALANCE_DRIFT")
                     self.store.begin_recovery(
@@ -2630,8 +2631,8 @@ class LendingRuntimeV3:
                 try:
                     self.on_policy_activated(pending_policy, pending["version_id"])
                 except Exception as exc:
-                    self._log(f"V3 ACTIVE 已切换，但配置镜像写入失败：{exc}")
-            self._log(f"v3 策略 {pending['version_id']} 已完成调整并生效。")
+                    self._log(f"{APP_LABEL} 生效策略已切换，但配置镜像写入失败：{exc}")
+            self._log(f"{APP_LABEL} 策略 {pending['version_id']} 已完成调整并生效。")
             return {"activated": pending["version_id"], "pending": False, "signals": pending_signals}
         canceled = self._cancel_hard_adjustments(
             adjustments,
@@ -2726,7 +2727,7 @@ class LendingRuntimeV3:
                         exc, decision.category, previous_mode=runtime["mode"], recovering=recovery["active"],
                     )
                 snapshot = self.hub.snapshot(completed_at)
-                self._log(f"v3 REST 同步失败：{exc}")
+                self._log(f"{APP_LABEL} REST 同步失败：{exc}")
             if recovery["active"] and self.diagnostics is not None:
                 finished = int(self.clock() * 1000) if now_ms is None else now
                 self.diagnostics.worker_recovery_probe(recovery, self.store.recovery_status(), now, finished)

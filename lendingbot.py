@@ -13,7 +13,7 @@ import traceback
 from decimal import Decimal, getcontext
 from http.server import ThreadingHTTPServer
 
-from bitfinex import APP_VERSION, Bitfinex, BitfinexApiError
+from bitfinex import APP_LABEL, APP_VERSION, Bitfinex, BitfinexApiError
 from ConnectionDiagnostics import ConnectionDiagnostics
 from Logger import Logger
 from AppContext import AppContext
@@ -1305,9 +1305,9 @@ def evaluate_live_preflight(config_path, client_factory=None, context=None):
         store = LendingStateStore(settings.state_db_file)
         active, policy = ensure_active_strategy_v3(store, settings)
         validate_policy_v3(policy, require_live_floors=True)
-        add_check("config", "V3 策略配置", True, f"SQLite ACTIVE {active['version_id']} 有效")
+        add_check("config", f"{APP_LABEL} 策略配置", True, f"生效策略 {active['version_id']} 已通过校验")
     except Exception as exc:
-        add_check("config", "V3 策略配置", False, str(exc))
+        add_check("config", f"{APP_LABEL} 策略配置", False, str(exc))
         return {"checks": checks, "warnings": warnings, "summary": {"strategyVersion": 3}}
 
     draft = store.strategy("DRAFT")
@@ -1323,10 +1323,10 @@ def evaluate_live_preflight(config_path, client_factory=None, context=None):
         warnings.append(
             {
                 "code": "CONFIG_MIRROR_DIFFERS",
-                "message": "配置文件中的 V3 镜像与 SQLite ACTIVE 不一致；本次预检和实盘只使用 ACTIVE。",
+                "message": "配置文件中的策略镜像与 SQLite ACTIVE 不一致；本次预检和实盘只使用 ACTIVE。",
             }
         )
-    add_check("v3_usd_only", "V3 币种范围", settings.currencies == ["USD"], "V3 仅允许 currencies = USD")
+    add_check("v3_usd_only", f"{APP_LABEL} 币种范围", settings.currencies == ["USD"], "仅允许 USD 放贷")
     add_check(
         "v3_websocket_dependency",
         "WebSocket 运行库",
@@ -1427,7 +1427,7 @@ def evaluate_live_preflight(config_path, client_factory=None, context=None):
             {"code": "NO_AVAILABLE_BALANCE", "message": "USD 当前没有可用资金；仍可先撤销不兼容的机器人挂单。"}
         )
     elif account["wallet"] < USD_ORDER_CHUNK:
-        warnings.append({"code": "BELOW_MINIMUM", "message": "USD 可用余额低于 V3 最低单笔金额。"})
+        warnings.append({"code": "BELOW_MINIMUM", "message": "USD 可用余额低于策略最低单笔金额。"})
     if incompatible_managed:
         warnings.append(
             {
@@ -1470,7 +1470,7 @@ def evaluate_live_preflight(config_path, client_factory=None, context=None):
         warnings.append(
             {
                 "code": "FUNDING_CAP_EXCEEDED",
-                "message": "当前账户敞口超过 V3 资金上限；不会创建新单，只能撤销机器人挂单。",
+                "message": "当前账户敞口超过策略资金上限；不会创建新单，只能撤销机器人挂单。",
             }
         )
 
@@ -1650,7 +1650,7 @@ def consume_controlled_bot_preflight(config_path, preflight_id, now=None, contex
     if failed:
         raise ConfigError("启动前重新核验失败，请重新运行预检")
     if summary.get("planHash") != current.get("planHash"):
-        raise ConfigError("实际 V3 计划在预检后发生变化，请重新运行预检")
+        raise ConfigError("实际挂单计划在预检后发生变化，请重新运行预检")
     if _canonical_sha256(summary.get("pendingCancellations") or []) != current.get("cancellationDigest"):
         raise ConfigError("待撤销挂单集合在预检后发生变化，请重新运行预检")
     if summary.get("externalAdoptionDigest") != current.get("externalAdoptionDigest"):
@@ -1885,6 +1885,7 @@ def load_dashboard_static_snapshot(directory, build_id, csrf_token=""):
         csrf_token,
         DASHBOARD_BUILD_PLACEHOLDER,
         DASHBOARD_CSRF_PLACEHOLDER,
+        app_label=APP_LABEL,
     )
 
 
@@ -2233,7 +2234,7 @@ def main(argv=None):
         normalization = normalize_current_active_strategy(args.config)
         if normalization["changed"]:
             log.log(
-                f"V3 ACTIVE 已规范化：{normalization['fromVersion']} -> {normalization['versionId']}；"
+                f"{APP_LABEL} 生效策略已规范化：{normalization['fromVersion']} -> {normalization['versionId']}；"
                 f"配置和数据库备份位于 {os.path.dirname(normalization['backup']['database'])}"
             )
         log.log("控制台已就绪；只有完成只读预检并确认后才会启动实盘机器人。")
@@ -2256,7 +2257,7 @@ def main(argv=None):
 
     normalization = normalize_current_active_strategy(args.config)
     if normalization["changed"]:
-        log.log(f"V3 ACTIVE 已规范化：{normalization['fromVersion']} -> {normalization['versionId']}")
+        log.log(f"{APP_LABEL} 生效策略已规范化：{normalization['fromVersion']} -> {normalization['versionId']}")
     log.log("欢迎使用 Bitfinex 自动放贷机器人（实盘运行）")
     preflight = evaluate_live_preflight(args.config)
     failed_checks = [check for check in preflight["checks"] if check["status"] == "fail"]

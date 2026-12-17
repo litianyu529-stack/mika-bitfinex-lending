@@ -470,6 +470,9 @@ class BitfinexBotTests(unittest.TestCase):
 
             preflight = lendingbot.create_controlled_bot_preflight(path, context=context)
             self.assertTrue(preflight["canStart"], preflight["checks"])
+            labels = {row["id"]: row["label"] for row in preflight["checks"]}
+            self.assertEqual(labels["config"], "V3.7.2 策略配置")
+            self.assertEqual(labels["v3_usd_only"], "V3.7.2 币种范围")
             self.assertEqual(preflight["summary"]["activeStrategyVersion"], draft)
             retried = lendingbot.commit_dashboard_strategy(path, payload, context)
             self.assertEqual(retried, saved)

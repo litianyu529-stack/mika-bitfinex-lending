@@ -18,6 +18,7 @@ from DomainTypes import WriteOutcome, WriteResult
 
 
 APP_VERSION = "0.3.7.2"
+APP_LABEL = "V" + APP_VERSION.removeprefix("0.")
 
 
 class BitfinexApiError(Exception):

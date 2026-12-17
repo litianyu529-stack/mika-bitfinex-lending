@@ -102,7 +102,7 @@
         const input = document.createElement(type === "select" ? "select" : "input");
         input.name = name;
         if (type === "select") {
-            for (const [value, label] of [["EXPLORATION_V4", "V3.5 原机制"], ["EXECUTABLE_PREMIUM_V1", "V3.6 可成交参考价＋溢价"]]) {
+            for (const [value, label] of [["EXPLORATION_V4", "标准探索定价"], ["EXECUTABLE_PREMIUM_V1", "可成交参考价＋溢价"]]) {
                 const option = document.createElement("option");
                 option.value = value;
                 option.textContent = label;
@@ -502,14 +502,14 @@
         byId("v3MarketSource").textContent = `${marketData.source || "--"}${marketData.publicAgeMs != null ? ` · ${marketData.publicAgeMs}ms` : ""}`;
         const history = status?.marketHistory || {};
         const fallbackLabels = {
-            V35_CONFIGURED: "配置使用原机制", VALIDATION_GATE_NOT_PASSED: "候选未通过验收",
+            V35_CONFIGURED: "标准行情窗口", VALIDATION_GATE_NOT_PASSED: "候选未通过验收",
             WARMING: "七天统计恢复中", BACKFILLING: "七天覆盖核验中", STALE: "统计已过期",
             DEGRADED: "行情核验失败", HISTORY_UNAVAILABLE: "行情统计不可用",
             HISTORY_SNAPSHOT_REJECTED: "行情快照与当前策略不匹配或已失效",
         };
         byId("v3HistoryMode").textContent = history.initialPricing === "G"
             ? "最近 2 万笔 · G 首次定价" : history.inputMode === "COMPLETE_WINDOW"
-            ? "完整七天／分期限" : `V3.5 · ${fallbackLabels[history.fallbackReason] || history.fallbackReason || "等待新状态"}`;
+            ? "完整七天／分期限" : `最近 2 万笔 · ${fallbackLabels[history.fallbackReason] || history.fallbackReason || "等待新状态"}`;
         const trialState = status?.fullWindowTrial?.state;
         const trialLabels = {
             ARMED: "等待完整窗口和起始对账", RUNNING: "实盘试跑中",

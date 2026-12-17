@@ -733,12 +733,12 @@ function renderStatus() {
     $("railSync").textContent = status.last_update || "--";
 
     const versionLabel = status.applicationVersion
-        ? `V${status.applicationVersion.replace(/^0\./, "")}` : "V3.5";
+        ? `V${status.applicationVersion.replace(/^0\./, "")}` : document.documentElement.dataset.version;
     const badge = $("statusSchemaBadge");
-    badge.textContent = !valid ? "等待实盘状态" : (stale ? "状态已过期" : `${versionLabel} · ${mode}`);
+    badge.textContent = !valid ? `${versionLabel} · 等待同步` : (stale ? `${versionLabel} · 已过期` : `${versionLabel} · ${mode}`);
     badge.classList.toggle("invalid", !valid || stale || Boolean(safeReason)
         || Boolean(notice && notice.title !== "挂单保护中"));
-    $("schemaState").textContent = !valid ? "未同步" : (stale ? `${versionLabel} · 已过期` : `${versionLabel} · ${mode}`);
+    $("schemaState").textContent = !valid ? `${versionLabel} · 未同步` : (stale ? `${versionLabel} · 已过期` : `${versionLabel} · ${mode}`);
     const releaseComparison = status.releaseComparison || {};
     $("releaseBoundary").textContent = releaseComparison.activatedAtMs
         ? formatDateTime(releaseComparison.activatedAtMs)
@@ -746,8 +746,8 @@ function renderStatus() {
     $("releaseBoundary").title = releaseComparison.activatedAtMs
         ? `${releaseComparison.boundarySource === "LIVE_SESSION_BEFORE_EXACT_TERM_EXPLORATION"
             ? "按首笔新定价订单所在的 LIVE 会话确定"
-            : "按首次 V3.5 启动确定"}；订单与成交统计以此时间分为更新前后，并使用等长时间窗口对比。`
-        : "首次使用 V3.5 状态库时自动写入，不会随重启改变。";
+            : "按首次启用历史统计时的记录确定"}；订单与成交统计以此时间分为更新前后，并使用等长时间窗口对比。`
+        : "历史统计起点固定，不随版本升级或重启改变。";
 
     const market = valid && status.market?.anchor_rate != null ? safeNumber(status.market.anchor_rate) * 100 : null;
     const plan = Array.isArray(status.strategyV3?.plan) ? status.strategyV3.plan : [];
@@ -924,11 +924,11 @@ function renderPreflight(data) {
 
     const summary = data.summary || {};
     if (summary.strategyVersion !== 3) {
-        throw new Error("后端返回了非 V3 预检，已阻断启动");
+        throw new Error("预检数据格式不兼容，已阻断启动");
     }
     const items = [
         ["币种", "USD"],
-        ["策略来源", `SQLite ACTIVE · ${summary.activeStrategyVersion || "--"}`],
+        ["策略来源", `生效策略 · ${summary.activeStrategyVersion || "--"}`],
         ["真实账户本金", `${formatAmount(summary.account?.total)} USD`],
         ["真实可用余额", `${formatAmount(summary.account?.wallet)} USD`],
         ["允许订单类型", (summary.enabledOrderTypes || []).join(" / ") || "--"],
