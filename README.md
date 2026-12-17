@@ -1,11 +1,24 @@
 # Mika Lending Bot 0.3.7.2 · Bitfinex USD 自动放贷
 
 [![Windows verification](https://github.com/litianyu529-stack/mika-bitfinex-lending/actions/workflows/windows-verify.yml/badge.svg?branch=release%2Fv0.3.7.2)](https://github.com/litianyu529-stack/mika-bitfinex-lending/actions/workflows/windows-verify.yml)
-[![Release](https://img.shields.io/github/v/release/litianyu529-stack/mika-bitfinex-lending)](https://github.com/litianyu529-stack/mika-bitfinex-lending/releases)
+[![V3.7.2](https://img.shields.io/badge/version-V3.7.2-blue)](https://github.com/litianyu529-stack/mika-bitfinex-lending/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.12](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
 
-面向单台 Windows 电脑、单一 Bitfinex 账户的 USD Funding 自动放贷工具。项目只保留 V3 策略；Dashboard 默认 `PAUSED`，只有完成真实账户只读预检并人工确认后才会启动 LIVE Worker。
+在 Windows 上自动管理 Bitfinex USD Funding。用本地控制台查看余额和挂单，为短、中、长期限设置最低净年化和资金上限。遇到断线或交易结果不明时，机器人先暂停写入，再核对订单状态。
+
+*Automated Bitfinex USD funding for Windows with a local dashboard, configurable lending limits, and order reconciliation.*
+
+**[下载 V3.7.2 试运行版](https://github.com/litianyu529-stack/mika-bitfinex-lending/releases/tag/v0.3.7.2)** · [Windows 快速开始](#快速开始) · [反馈问题](https://github.com/litianyu529-stack/mika-bitfinex-lending/issues)
+
+![Mika Lending Bot 总览，显示模拟余额、资金分布和挂单状态](docs/dashboard-preview.png)
+
+*控制台总览 · 演示数据*
+
+V3.7.2 保留两小时手动挂单保护、Schema 19 和更快的断连恢复。收到新的 USD 挂单变更后可提前触发完整只读对账。纯网络断连在两次完整对账通过且无未决操作后恢复实盘，两次检查间隔至少 15 秒。
+
+- **控制资金与利率**：为三个期限池设置最低净年化，并限制可参与放贷的金额。
+- **先对账再恢复**：提交或撤单结果不明时，核对交易所记录后才继续写入。
+- **本地管理**：控制台仅监听本机，默认暂停，实盘需要预检和人工确认。
 
 > [!WARNING]
 > 本项目会在 Bitfinex 账户中执行真实资金操作，不承诺收益。首次使用请保持 Dashboard 为 `PAUSED`，核对 API 权限、资金上限和最低净 APR，并从小额资金开始。
@@ -50,6 +63,8 @@ V3.6 增加后台七天行情统计、真实事件回测和独立快速层起价
 ## 快速开始
 
 运行环境：Windows、Python 3.12（CI 验证版本）和 Node.js 22（仅开发验证需要）。
+
+在所选 Release 的 Assets 中下载 `Source code (zip)`，解压后在目录中打开 PowerShell。
 
 ```powershell
 python -m pip install -r requirements.txt
