@@ -17,7 +17,7 @@ import urllib3
 from DomainTypes import WriteOutcome, WriteResult
 
 
-APP_VERSION = "0.3.7.1"
+APP_VERSION = "0.3.7.2"
 
 
 class BitfinexApiError(Exception):

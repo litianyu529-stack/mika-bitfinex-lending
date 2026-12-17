@@ -4852,8 +4852,8 @@ def test_v35_release_boundary_is_immutable_and_splits_equal_windows(tmp_path):
     first = LendingStateStore(path, clock=lambda: activated / 1000)
 
     assert first.release_boundary() == {
-        "version": "0.3.6.0",
-        "label": "V3.6",
+        "version": "0.3.7.2",
+        "label": "V3.7.2",
         "baselineVersion": "0.3.5.2",
         "baselineLabel": "V3.5",
         "v36ActivatedAtMs": None,
@@ -4903,8 +4903,8 @@ def test_v35_release_boundary_moves_back_to_exact_term_live_session(tmp_path):
 
     restarted = LendingStateStore(path, clock=lambda: (published_at + 60_000) / 1000)
     assert restarted.release_boundary() == {
-        "version": "0.3.6.0",
-        "label": "V3.6",
+        "version": "0.3.7.2",
+        "label": "V3.7.2",
         "baselineVersion": "0.3.5.2",
         "baselineLabel": "V3.5",
         "v36ActivatedAtMs": None,

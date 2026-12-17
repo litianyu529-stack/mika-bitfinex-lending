@@ -35,8 +35,8 @@ AUTO_RECOVERABLE_PAUSE_REASONS = {
 }
 LEGACY_REPRICE_CURVE = "LEGACY"
 EXACT_TERM_EXPLORATION_CURVE = "EXACT_TERM_EXPLORATION_V4"
-CURRENT_RELEASE = "0.3.6.0"
-CURRENT_RELEASE_LABEL = "V3.6"
+CURRENT_RELEASE = "0.3.7.2"
+CURRENT_RELEASE_LABEL = "V3.7.2"
 CURRENT_SCHEMA_VERSION = 19
 SCHEMA_FAMILY = "v3"
 STATISTICS_WINDOWS = {"1d": 1, "7d": 7, "30d": 30, "90d": 90, "all": None}
@@ -1985,7 +1985,7 @@ class LendingStateStore(ManualProtectionStore):
         connection.execute(
             """INSERT INTO strategy_events(event_type,from_version,to_version,reason,created_at_ms)
                VALUES('V36_ACTIVATED','0.3.5.2',?,?,?)""",
-            (CURRENT_RELEASE, json.dumps(details or {}, ensure_ascii=False, sort_keys=True, default=str), now),
+            ("0.3.6.0", json.dumps(details or {}, ensure_ascii=False, sort_keys=True, default=str), now),
         )
         return now
 

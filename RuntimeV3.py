@@ -416,6 +416,13 @@ class LendingRuntimeV3:
             and observed is not None and 0 <= now - observed < 60_000 and not snapshot.get("safeRequired")
         )
         signals["borrowDepthObservedAtMs"] = observed
+        if (not requested and signals["historyMode"] == "LEGACY_INPUT" and snapshot.get("book")
+                and observed is not None and 0 <= now - observed < 60_000 and not snapshot.get("safeRequired")):
+            signals["initialBorrowLevels"] = [
+                (r["period"], level["rate"], level["amount"])
+                for p in signals["periodSelection"]["byPool"].values()
+                for r in p["scores"] for level in r["borrowLevels"]
+            ]
         reason = None
         if not requested:
             reason = "V35_CONFIGURED"
@@ -430,6 +437,7 @@ class LendingRuntimeV3:
             if key not in {"global", "windows", "periodDemand", "byPeriod", "periodWindows"}
         }
         self._history_status.update(
+            initialPricing="G" if "initialBorrowLevels" in signals else "STANDARD",
             inputMode=signals["historyMode"], quickPricingMode=(
                 EXECUTABLE_QUICK_MODE if signals["quickPricingEnabled"] else "EXPLORATION_V4"
             ), fallbackReason=reason,
@@ -1532,7 +1540,7 @@ class LendingRuntimeV3:
             if runtime["mode"] == "PAUSED" and runtime.get("safe_reason"):
                 self.log.refreshStatus(f"PAUSED：{runtime.get('safe_reason') or '策略已暂停'}")
             else:
-                self.log.refreshStatus(f"V3.6 {runtime['mode']} 状态已同步。")
+                self.log.refreshStatus(f"V3.7.2 {runtime['mode']} 状态已同步。")
         return status
 
     def _submit_plan(

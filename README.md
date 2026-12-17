@@ -1,6 +1,6 @@
-# Mika Lending Bot 0.3.7.1 · Bitfinex USD 自动放贷
+# Mika Lending Bot 0.3.7.2 · Bitfinex USD 自动放贷
 
-[![Windows verification](https://github.com/litianyu529-stack/mika-bitfinex-lending/actions/workflows/windows-verify.yml/badge.svg?branch=V4)](https://github.com/litianyu529-stack/mika-bitfinex-lending/actions/workflows/windows-verify.yml)
+[![Windows verification](https://github.com/litianyu529-stack/mika-bitfinex-lending/actions/workflows/windows-verify.yml/badge.svg?branch=release%2Fv0.3.7.2)](https://github.com/litianyu529-stack/mika-bitfinex-lending/actions/workflows/windows-verify.yml)
 [![Release](https://img.shields.io/github/v/release/litianyu529-stack/mika-bitfinex-lending)](https://github.com/litianyu529-stack/mika-bitfinex-lending/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
@@ -9,6 +9,8 @@
 
 > [!WARNING]
 > 本项目会在 Bitfinex 账户中执行真实资金操作，不承诺收益。首次使用请保持 Dashboard 为 `PAUSED`，核对 API 权限、资金上限和最低净 APR，并从小额资金开始。
+
+V3.7.2 在最近 2 万笔行情模式下启用 G 首次定价。仅在盘口不足 60 秒且无需安全暂停时，按同期限借款深度与近期成交调整新建公开限价单。原有底价、资金分配、订单保护和后续调价规则保持不变。运行状态中的 marketHistory.initialPricing 为 G 时表示本轮已启用。回测不保证实盘收益。
 
 V3.7.1 增加完整 7 天成交窗口与原策略规则的独立对照。开关默认关闭，普通启动继续使用已保存的策略。
 详见 [V3.7.1 验收流程](docs/strategy-validation.md#v371-完整-7-天窗口对照)。
@@ -121,7 +123,7 @@ python -m pip install -r requirements-dev.txt
 
 ## 版本与文件
 
-- 应用/User-Agent：`0.3.6.2`
+- 应用/User-Agent：`0.3.7.2`
 - Dashboard：按内容生成 build hash
 - 核心入口：`lendingbot.py --dashboard`、`lendingbot.py --live`
 - 状态库：`.state/lendingbot-v3.sqlite3`

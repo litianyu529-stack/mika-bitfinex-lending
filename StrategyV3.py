@@ -2059,6 +2059,9 @@ def build_strategy_plan_v3(
                     )
             depth.take(row["period"], row["effective_rate"], row["amount"])
 
+    if "initialBorrowLevels" in signals:
+        _price_new_limits(plan, signals, policy)
+
     new_variable_amount = max(D("0"), variable_used - max(D("0"), D(existing_exposure.get("variable", 0))))
     new_hidden_amount = max(D("0"), hidden_used - max(D("0"), D(existing_exposure.get("hidden", 0))))
     plan_hash = _plan_hash(strategy_version, total_principal, available, exposure_by_pool, existing_exposure, plan)
@@ -2109,6 +2112,43 @@ def build_strategy_plan_v3(
         }
     )
     return response
+
+
+def _price_new_limits(plan, signals, policy):
+    """Price final slice sizes once, without touching the replacement path."""
+    depth = BorrowDepth(signals["initialBorrowLevels"])
+    terms = {r["period"]: r for p in signals["periodSelection"]["byPool"].values() for r in p["scores"]}
+    for row in plan:
+        if row["offer_type"] != "LIMIT" or row["hidden"] or row.get("flags", 0) & 64:
+            continue
+        period, size, original = row["period"], row["amount"], row["effective_rate"]
+        term = terms[period]
+        floor = ceil_rate_tick(row["gross_daily_floor"])
+        rate = original
+        if not row.get("quote_at_floor") and not row.get("borrowDepthQuote"):
+            hour = term["rateWindows"]["1h"]
+            recent = term["rateWindows"]["5m"]
+            bid = depth.quote(period, size, floor)
+            # Capture a better full-size bid on any layer. Concede only on quick orders.
+            if bid and bid > original:
+                rate = bid
+            elif row["layer"] == "quick" and hour["count"] >= 5:
+                if bid and bid >= hour["median"] and original > bid:
+                    rate = bid
+                elif recent["count"] >= 3 and recent["volume"] >= size and term["bestOfferRate"] > 0:
+                    cap = max(floor, hour["median"], recent["q75"], term["bestOfferRate"])
+                    rate = min(original, ceil_rate_tick(cap))
+            elif row["layer"] == "balanced" and hour["count"] >= 10 and hour["volume"] >= size:
+                if term["bestOfferRate"] > 0:
+                    cap = max(floor, hour["q75"], recent["q75"], term["bestOfferRate"])
+                    rate = min(original, ceil_rate_tick(cap + policy.minimum_rate_change))
+        depth.take(period, rate, size)
+        if rate == original:
+            continue
+        row.update(submitted_rate=rate, effective_rate=rate, target_rate=rate,
+                   fixed_landing_rate=min(rate, row["fixed_landing_rate"]), initialOriginalRate=original)
+        score, components, apr = _score_candidate(row, row, signals, policy, policy.floor_apr(row["pool"]))
+        row.update(score=score, score_components=components, net_apr=apr)
 
 
 def _apply_borrow_depth_quote(row, rate, signals, policy, floor_apr):
